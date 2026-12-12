@@ -40,7 +40,7 @@ void spawn(const char *command) {
 	}
 }
 
-struct output *active_output(struct server *server) {
+struct output *pointer_output(struct server *server) {
 	struct wlr_output *wlr = wlr_output_layout_output_at(server->layout,
 		server->cursor->x, server->cursor->y);
 	struct output *output;
@@ -49,8 +49,16 @@ struct output *active_output(struct server *server) {
 			return output;
 		}
 	}
-	if (server->focused && server->focused->output) {
-		return server->focused->output;
+	return NULL;
+}
+
+struct output *active_output(struct server *server) {
+	if (server->workspace_output) {
+		return server->workspace_output;
+	}
+	struct output *output = pointer_output(server);
+	if (output) {
+		return output;
 	}
 	return wl_list_empty(&server->outputs) ? NULL :
 		wl_container_of(server->outputs.next, output, link);
@@ -119,10 +127,12 @@ static void destroy_output(struct wl_listener *listener, void *data) {
 	pixman_region32_fini(&output->saved_scene_damage);
 	struct output *next = wl_list_empty(&server->outputs) ? NULL :
 		wl_container_of(server->outputs.next, next, link);
+	if (server->workspace_output == output) server->workspace_output = next;
 	struct view *view;
 	wl_list_for_each(view, &server->views, link) {
 		if (view->output == output) {
 			view->output = next;
+			view->workspace = next && view->mapped ? next->workspace : NULL;
 			view->positioned = false;
 			if (!next) {
 				wlr_scene_node_set_enabled(&view->tree->node, false);
@@ -134,8 +144,12 @@ static void destroy_output(struct wl_listener *listener, void *data) {
 		wlr_scene_node_destroy(&output->background->node);
 	}
 	if (next) {
+		workspace_prune(next);
 		layout_output(next);
+	} else if (server->focused && !server->focused->output) {
+		focus_view(server, NULL);
 	}
+	workspace_finish(output);
 	free(output);
 }
 
@@ -209,6 +223,10 @@ static void new_output(struct wl_listener *listener, void *data) {
 	}
 	output->server = server;
 	output->wlr = wlr;
+	if (!workspace_init(output)) {
+		free(output);
+		return;
+	}
 	pixman_region32_init(&output->saved_scene_damage);
 	LISTEN(&wlr->events.damage, output->before_output_damage, before_output_damage);
 	output->scene = wlr_scene_output_create(server->scene, wlr);
@@ -226,6 +244,7 @@ static void new_output(struct wl_listener *listener, void *data) {
 		wl_list_remove(&output->before_output_damage.link);
 		wl_list_remove(&output->after_output_damage.link);
 		pixman_region32_fini(&output->saved_scene_damage);
+		workspace_finish(output);
 		free(output);
 		return;
 	}
@@ -241,9 +260,11 @@ static void new_output(struct wl_listener *listener, void *data) {
 	wl_list_for_each(view, &server->views, link) {
 		if (!view->output) {
 			view->output = output;
+			view->workspace = view->mapped ? output->workspace : NULL;
 			wlr_scene_node_set_enabled(&view->tree->node, view->mapped);
 		}
 	}
+	workspace_prune(output);
 	layout_output(output);
 	wlr_output_schedule_frame(wlr);
 	wlr_log(WLR_INFO, "Enabled output %s", wlr->name);

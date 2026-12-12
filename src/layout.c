@@ -67,7 +67,7 @@ static bool needs_raise(struct view *view) {
 	}
 	struct view *other;
 	wl_list_for_each(other, &view->server->views, link) {
-		if (other->mapped && other->output == view->output &&
+		if (view_on_workspace(other, view->output) &&
 				(other->fullscreened || other->maximized)) {
 			return true;
 		}
@@ -96,6 +96,9 @@ static void app_id_changed(struct wl_listener *listener, void *data) {
 }
 
 static void place(struct view *view) {
+	if (!view_on_workspace(view, view->output)) {
+		return;
+	}
 	struct wlr_box bounds = output_box(view->output);
 	bool scrolls = !view->is_floating && !view->fullscreened && !view->maximized;
 	int x = lround(view->x - (scrolls ? view->output->scroll : 0));
@@ -141,11 +144,11 @@ void layout_output(struct output *output) {
 	int tiled_count = 0;
 	struct view *candidate;
 	wl_list_for_each(candidate, &server->views, link) {
-		if (candidate->mapped && candidate->output == output && scrolls(candidate)) tiled_count++;
+		if (view_on_workspace(candidate, output) && scrolls(candidate)) tiled_count++;
 	}
 	struct view *view;
 	wl_list_for_each(view, &server->views, link) {
-		if (!view->mapped || view->output != output) {
+		if (!view_on_workspace(view, output)) {
 			continue;
 		}
 		if (wlr_box_empty(&view->floating)) {
@@ -216,7 +219,7 @@ static void reveal(struct view *view) {
 }
 
 void focus_view(struct server *server, struct view *view) {
-	if (view && (!view->mapped || !view->output)) {
+	if (view && !view_on_workspace(view, view->output)) {
 		return;
 	}
 	if (server->focused == view) {
@@ -227,6 +230,10 @@ void focus_view(struct server *server, struct view *view) {
 	}
 	struct view *previous = server->focused;
 	server->focused = view;
+	if (view) {
+		view->workspace->focused = view;
+		server->workspace_output = view->output;
+	}
 	if (previous) {
 		wlr_xdg_toplevel_set_activated(previous->xdg, false);
 		border_color(previous);
@@ -261,7 +268,7 @@ void focus_step(struct server *server, int direction) {
 		link = direction > 0 ? link->next : link->prev;
 		if (link != head) {
 			struct view *view = wl_container_of(link, view, link);
-			if (view->mapped && view->output == output) {
+			if (view_on_workspace(view, output)) {
 				focus_view(server, view);
 				return;
 			}
@@ -320,7 +327,7 @@ bool animate(struct output *output, double now) {
 	bool moving = output->scroll != output->scroll_goal;
 	struct view *view;
 	wl_list_for_each(view, &output->server->views, link) {
-		if (!view->mapped || view->output != output) {
+		if (!view_on_workspace(view, output)) {
 			continue;
 		}
 		double x = approach(view->x, view->target.x, factor);
@@ -379,8 +386,21 @@ static void map(struct wl_listener *listener, void *data) {
 	}
 	view->alpha = view->server->effects && !view->fullscreened ? .12 : 1;
 	if (view->output) {
-		layout_output(view->output);
-		focus_view(view->server, view);
+		view->workspace = view->output->workspace;
+		struct wlr_xdg_toplevel *parent = view->xdg->parent;
+		struct view *owner;
+		wl_list_for_each(owner, &view->server->views, link) {
+			if (owner->xdg == parent && owner->mapped && owner->output) {
+				view->output = owner->output;
+				view->workspace = owner->workspace;
+				break;
+			}
+		}
+		workspace_prune(view->output);
+		if (view_on_workspace(view, view->output)) {
+			layout_output(view->output);
+			focus_view(view->server, view);
+		}
 	}
 }
 
@@ -390,6 +410,8 @@ static void unmap(struct wl_listener *listener, void *data) {
 	struct server *server = view->server;
 	effects_damage_view(view);
 	view->mapped = false;
+	if (view->workspace && view->workspace->focused == view) view->workspace->focused = NULL;
+	view->workspace = NULL;
 	view->requested_width = view->requested_height = -1;
 	if (server->grabbed == view) {
 		server->grabbed = NULL;
@@ -402,6 +424,7 @@ static void unmap(struct wl_listener *listener, void *data) {
 		}
 	}
 	if (view->output) {
+		workspace_prune(view->output);
 		layout_output(view->output);
 		if (server->focused && server->focused->output == view->output) {
 			reveal(server->focused);
@@ -427,7 +450,7 @@ static void commit(struct wl_listener *listener, void *data) {
 			effects_damage_view(view);
 			bool width_changed = geometry.width != view->geometry.width;
 			view->geometry = geometry;
-			if (width_changed && scrolls(view)) {
+			if (width_changed && scrolls(view) && view_on_workspace(view, view->output)) {
 				layout_output(view->output);
 				if (view->server->focused == view) reveal(view);
 			}

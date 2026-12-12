@@ -191,7 +191,7 @@ static void axis(struct wl_listener *listener, void *data) {
 	struct server *server = wl_container_of(listener, server, axis);
 	struct wlr_pointer_axis_event *event = data;
 	if (mods(server) & WLR_MODIFIER_LOGO) {
-		scroll_output(active_output(server), event->delta * 8);
+		scroll_output(pointer_output(server), event->delta * 8);
 		return;
 	}
 	wlr_seat_pointer_notify_axis(server->seat, event->time_msec, event->orientation,
@@ -202,7 +202,7 @@ static void swipe(struct wl_listener *listener, void *data) {
 	struct server *server = wl_container_of(listener, server, swipe);
 	struct wlr_pointer_swipe_update_event *event = data;
 	if (event->fingers == 3 && fabs(event->dx) > fabs(event->dy)) {
-		scroll_output(active_output(server), -event->dx * 2.5);
+		scroll_output(pointer_output(server), -event->dx * 2.5);
 	}
 }
 
@@ -240,6 +240,14 @@ static bool binding(struct server *server, xkb_keysym_t sym, uint32_t modifiers)
 	}
 	if (!action && modifiers == (WLR_MODIFIER_CTRL | WLR_MODIFIER_SHIFT) && sym == XKB_KEY_z)
 		action = "toggle-transparency";
+	if (!action && (modifiers == WLR_MODIFIER_ALT || modifiers == WLR_MODIFIER_CTRL)) {
+		if (sym == XKB_KEY_Left) action = "workspace-left";
+		if (sym == XKB_KEY_Right) action = "workspace-right";
+	}
+	if (!action && modifiers == (WLR_MODIFIER_CTRL | WLR_MODIFIER_LOGO)) {
+		if (sym == XKB_KEY_Left) action = "move-to-workspace-left";
+		if (sym == XKB_KEY_Right) action = "move-to-workspace-right";
+	}
 	if (!action || !strcmp(action, "none")) return false;
 	if (!strncmp(action, "spawn ", 6)) spawn(action + 6);
 	else if (!strcmp(action, "terminal")) spawn(server->terminal);
@@ -248,6 +256,10 @@ static bool binding(struct server *server, xkb_keysym_t sym, uint32_t modifiers)
 		wlr_log(WLR_INFO, "New windows open %s", server->spawn_floating ? "floating" : "in the scrolling strip");
 	}
 	else if (!strcmp(action, "toggle-window-floating")) toggle_window_floating(server->focused);
+	else if (!strcmp(action, "workspace-left")) workspace_step(server, -1, false);
+	else if (!strcmp(action, "workspace-right")) workspace_step(server, 1, false);
+	else if (!strcmp(action, "move-to-workspace-left")) workspace_step(server, -1, true);
+	else if (!strcmp(action, "move-to-workspace-right")) workspace_step(server, 1, true);
 	else if (!strcmp(action, "focus-left")) focus_step(server, -1);
 	else if (!strcmp(action, "focus-right")) focus_step(server, 1);
 	else if (!strcmp(action, "quit")) wl_display_terminate(server->display);

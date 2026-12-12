@@ -25,11 +25,19 @@ struct gpu_output {
 	bool timeline_checked;
 };
 
+struct workspace {
+	struct wl_list link;
+	struct view *focused;
+	double scroll, scroll_goal;
+};
+
 struct output {
 	struct server *server;
 	struct wlr_output *wlr;
 	struct wlr_scene_output *scene;
 	struct wlr_scene_rect *background;
+	struct wl_list workspaces;
+	struct workspace *workspace;
 	struct wl_list link;
 	struct wl_listener frame, destroy, request_state;
 	struct wl_listener before_output_damage, after_output_damage;
@@ -43,6 +51,7 @@ struct output {
 struct view {
 	struct server *server;
 	struct output *output;
+	struct workspace *workspace;
 	struct wlr_xdg_toplevel *xdg;
 	struct wlr_scene_tree *tree, *content;
 	struct wlr_scene_rect *border;
@@ -78,6 +87,7 @@ struct server {
 	struct wlr_seat *seat;
 	struct wl_list outputs, views, keyboards;
 	struct view *focused, *grabbed;
+	struct output *workspace_output;
 	struct wlr_box grab_box;
 	double grab_x, grab_y;
 	uint32_t grab_edges, grab_button;
@@ -96,7 +106,13 @@ double monotime(void);
 void cycle_repaint_mode(struct server *server);
 void spawn(const char *command);
 struct output *active_output(struct server *server);
+struct output *pointer_output(struct server *server);
 void layout_output(struct output *output);
+bool workspace_init(struct output *output);
+void workspace_finish(struct output *output);
+void workspace_prune(struct output *output);
+void workspace_step(struct server *server, int direction, bool move);
+bool view_on_workspace(const struct view *view, const struct output *output);
 void focus_view(struct server *server, struct view *view);
 void focus_step(struct server *server, int direction);
 void set_fullscreen(struct view *view, bool fullscreen);
