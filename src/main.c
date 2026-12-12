@@ -1,0 +1,449 @@
+#include "vile.h"
+
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <wlr/backend.h>
+#include <wlr/render/allocator.h>
+#include <wlr/render/gles2.h>
+#include <wlr/render/wlr_renderer.h>
+#include <wlr/types/wlr_compositor.h>
+#include <wlr/types/wlr_cursor.h>
+#include <wlr/types/wlr_data_device.h>
+#include <wlr/types/wlr_output_layout.h>
+#include <wlr/types/wlr_primary_selection_v1.h>
+#include <wlr/types/wlr_seat.h>
+#include <wlr/types/wlr_subcompositor.h>
+#include <wlr/types/wlr_viewporter.h>
+#include <wlr/types/wlr_xcursor_manager.h>
+#include <wlr/types/wlr_xdg_output_v1.h>
+#include <wlr/util/log.h>
+
+double monotime(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+void spawn(const char *command) {
+	pid_t child = fork();
+	if (child < 0) {
+		perror("fork");
+	} else if (child == 0) {
+		struct sigaction action = {.sa_handler = SIG_DFL};
+		sigaction(SIGCHLD, &action, NULL);
+		setsid();
+		execl("/bin/sh", "sh", "-c", command, (char *)NULL);
+		_exit(127);
+	}
+}
+
+struct output *active_output(struct server *server) {
+	struct wlr_output *wlr = wlr_output_layout_output_at(server->layout,
+		server->cursor->x, server->cursor->y);
+	struct output *output;
+	wl_list_for_each(output, &server->outputs, link) {
+		if (output->wlr == wlr) {
+			return output;
+		}
+	}
+	if (server->focused && server->focused->output) {
+		return server->focused->output;
+	}
+	return wl_list_empty(&server->outputs) ? NULL :
+		wl_container_of(server->outputs.next, output, link);
+}
+
+static void frame(struct wl_listener *listener, void *data) {
+	(void)data;
+	struct output *output = wl_container_of(listener, output, frame);
+	if (!output->wlr->enabled) {
+		return;
+	}
+	bool moving = animate(output, monotime());
+	bool use_effects = output->server->effects &&
+		output->server->repaint_mode != SCENE_REFERENCE &&
+		output->wlr->transform == WL_OUTPUT_TRANSFORM_NORMAL;
+	if (use_effects != output->used_effects) {
+		wlr_damage_ring_add_whole(&output->scene->damage_ring);
+		wlr_damage_ring_add_whole(&output->gpu.history);
+		output->used_effects = use_effects;
+	}
+	bool ok = use_effects ? effects_frame(output) : wlr_scene_output_commit(output->scene, NULL);
+	if (ok) {
+		struct timespec now;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		wlr_scene_output_send_frame_done(output->scene, &now);
+	}
+	if (moving) {
+		wlr_output_schedule_frame(output->wlr);
+	}
+}
+
+/* wlroots folds output-local damage (including the software cursor) into its
+ * scene ring. Preserve the scene region across that listener: our output
+ * copy and cursor pass repair output-local damage independently. */
+static void before_output_damage(struct wl_listener *listener, void *data) {
+	(void)data;
+	struct output *output = wl_container_of(listener, output, before_output_damage);
+	if (output->scene && output->server->effects &&
+			output->server->repaint_mode == DAMAGE_CACHE && !output->gpu.failed &&
+			output->wlr->transform == WL_OUTPUT_TRANSFORM_NORMAL) {
+		pixman_region32_copy(&output->saved_scene_damage, &output->scene->damage_ring.current);
+		output->separating_output_damage = true;
+	}
+}
+
+static void after_output_damage(struct wl_listener *listener, void *data) {
+	(void)data;
+	struct output *output = wl_container_of(listener, output, after_output_damage);
+	if (output->separating_output_damage) {
+		pixman_region32_copy(&output->scene->damage_ring.current, &output->saved_scene_damage);
+		output->separating_output_damage = false;
+		output->needs_copy = true;
+	}
+}
+
+static void destroy_output(struct wl_listener *listener, void *data) {
+	(void)data;
+	struct output *output = wl_container_of(listener, output, destroy);
+	struct server *server = output->server;
+	wl_list_remove(&output->link);
+	wl_list_remove(&output->frame.link);
+	wl_list_remove(&output->request_state.link);
+	wl_list_remove(&output->destroy.link);
+	wl_list_remove(&output->before_output_damage.link);
+	wl_list_remove(&output->after_output_damage.link);
+	pixman_region32_fini(&output->saved_scene_damage);
+	struct output *next = wl_list_empty(&server->outputs) ? NULL :
+		wl_container_of(server->outputs.next, next, link);
+	struct view *view;
+	wl_list_for_each(view, &server->views, link) {
+		if (view->output == output) {
+			view->output = next;
+			view->positioned = false;
+			if (!next) {
+				wlr_scene_node_set_enabled(&view->tree->node, false);
+			}
+		}
+	}
+	effects_finish(output);
+	if (output->background) {
+		wlr_scene_node_destroy(&output->background->node);
+	}
+	if (next) {
+		layout_output(next);
+	}
+	free(output);
+}
+
+static void layout_change(struct wl_listener *listener, void *data) {
+	(void)data;
+	struct server *server = wl_container_of(listener, server, layout_change);
+	struct output *output;
+	wl_list_for_each(output, &server->outputs, link) {
+		if (wlr_output_layout_get(server->layout, output->wlr)) {
+			layout_output(output);
+		}
+	}
+}
+
+static void request_state(struct wl_listener *listener, void *data) {
+	struct output *output = wl_container_of(listener, output, request_state);
+	struct wlr_output_event_request_state *event = data;
+	if (wlr_output_commit_state(output->wlr, event->state)) {
+		layout_output(output);
+		wlr_damage_ring_add_whole(&output->scene->damage_ring);
+		wlr_output_schedule_frame(output->wlr);
+	}
+}
+
+static void new_output(struct wl_listener *listener, void *data) {
+	struct server *server = wl_container_of(listener, server, new_output);
+	struct wlr_output *wlr = data;
+	if (wlr->non_desktop || !wlr_output_init_render(wlr, server->allocator, server->renderer)) {
+		return;
+	}
+	struct wlr_output_state state;
+	wlr_output_state_init(&state);
+	wlr_output_state_set_enabled(&state, true);
+	const struct monitor_config *profile = NULL;
+	for (int i = 0; i < server->config.monitor_count; i++) {
+		if (!strcmp(wlr->name, server->config.monitors[i].name)) profile = &server->config.monitors[i];
+	}
+	struct wlr_output_mode *preferred = wlr_output_preferred_mode(wlr), *mode = preferred;
+	if (profile && profile->width) {
+		struct wlr_output_mode *candidate;
+		int best = 501;
+		wl_list_for_each(candidate, &wlr->modes, link) {
+			int delta = abs(candidate->refresh - profile->refresh);
+			if (candidate->width == profile->width && candidate->height == profile->height && delta < best) {
+				mode = candidate;
+				best = delta;
+			}
+		}
+		if (best == 501) wlr_log(WLR_INFO, "%s: requested mode unavailable, using preferred mode", wlr->name);
+	}
+	if (mode) wlr_output_state_set_mode(&state, mode);
+	if (profile && profile->scale > 0) wlr_output_state_set_scale(&state, profile->scale);
+	bool enabled = wlr_output_commit_state(wlr, &state);
+	if (!enabled && profile) {
+		wlr_log(WLR_INFO, "%s: configured output state rejected, trying defaults", wlr->name);
+		wlr_output_state_finish(&state);
+		wlr_output_state_init(&state);
+		wlr_output_state_set_enabled(&state, true);
+		if (preferred) wlr_output_state_set_mode(&state, preferred);
+		enabled = wlr_output_commit_state(wlr, &state);
+	}
+	wlr_output_state_finish(&state);
+	if (!enabled) {
+		wlr_log(WLR_ERROR, "Could not enable %s", wlr->name);
+		return;
+	}
+
+	struct output *output = calloc(1, sizeof(*output));
+	if (!output) {
+		return;
+	}
+	output->server = server;
+	output->wlr = wlr;
+	pixman_region32_init(&output->saved_scene_damage);
+	LISTEN(&wlr->events.damage, output->before_output_damage, before_output_damage);
+	output->scene = wlr_scene_output_create(server->scene, wlr);
+	LISTEN(&wlr->events.damage, output->after_output_damage, after_output_damage);
+	struct wlr_output_layout_output *entry = profile && profile->positioned ?
+		wlr_output_layout_add(server->layout, wlr, profile->x, profile->y) :
+		wlr_output_layout_add_auto(server->layout, wlr);
+	if (!output->scene || !entry) {
+		if (output->scene) {
+			wlr_scene_output_destroy(output->scene);
+		}
+		if (entry) {
+			wlr_output_layout_remove(server->layout, wlr);
+		}
+		wl_list_remove(&output->before_output_damage.link);
+		wl_list_remove(&output->after_output_damage.link);
+		pixman_region32_fini(&output->saved_scene_damage);
+		free(output);
+		return;
+	}
+	wlr_scene_output_layout_add_output(server->scene_layout, entry, output->scene);
+	const float color[4] = {0.048f, 0.063f, 0.096f, 1};
+	output->background = wlr_scene_rect_create(server->backgrounds, 1, 1, color);
+	wlr_damage_ring_init(&output->gpu.history);
+	wl_list_insert(server->outputs.prev, &output->link);
+	LISTEN(&wlr->events.frame, output->frame, frame);
+	LISTEN(&wlr->events.destroy, output->destroy, destroy_output);
+	LISTEN(&wlr->events.request_state, output->request_state, request_state);
+	struct view *view;
+	wl_list_for_each(view, &server->views, link) {
+		if (!view->output) {
+			view->output = output;
+			wlr_scene_node_set_enabled(&view->tree->node, view->mapped);
+		}
+	}
+	layout_output(output);
+	wlr_output_schedule_frame(wlr);
+	wlr_log(WLR_INFO, "Enabled output %s", wlr->name);
+}
+
+static int terminate(int signal, void *data) {
+	(void)signal;
+	wl_display_terminate(data);
+	return 0;
+}
+
+void cycle_repaint_mode(struct server *server) {
+	if (!server->effects) {
+		return;
+	}
+	const char *mode = NULL;
+	switch (server->repaint_mode) {
+	case DAMAGE_CACHE:
+		server->repaint_mode = DAMAGE_FULL;
+		mode = "GLES full repaint";
+		break;
+	case DAMAGE_FULL:
+		server->repaint_mode = SCENE_REFERENCE;
+		mode = "wlroots scene renderer";
+		break;
+	case SCENE_REFERENCE:
+		server->repaint_mode = DAMAGE_NORMAL;
+		mode = "GLES tracked damage with swapchain reuse";
+		break;
+	case DAMAGE_NORMAL:
+		server->repaint_mode = DAMAGE_CACHE;
+		mode = "GLES cached scene with full output copy";
+		break;
+	}
+	wlr_log(WLR_INFO, "Flicker diagnostic: %s", mode);
+	struct output *output;
+	wl_list_for_each(output, &server->outputs, link) {
+		wlr_damage_ring_add_whole(&output->scene->damage_ring);
+		wlr_output_schedule_frame(output->wlr);
+	}
+}
+
+int main(int argc, char **argv) {
+	const char *startup = NULL, *config_path = NULL;
+	bool check_config = false;
+	bool disable_effects = false;
+	bool debug = false;
+	for (int i = 1; i < argc; i++) {
+		if (!strcmp(argv[i], "--config") && i + 1 < argc) {
+			config_path = argv[++i];
+		} else if (!strcmp(argv[i], "--check-config")) {
+			check_config = true;
+		} else if (!strcmp(argv[i], "--no-effects")) {
+			disable_effects = true;
+		} else if (!strcmp(argv[i], "--debug")) {
+			debug = true;
+		} else if (!strcmp(argv[i], "-s") && i + 1 < argc) {
+			startup = argv[++i];
+		} else {
+			fprintf(stderr, "Usage: %s [-s command] [--config PATH] [--check-config] [--no-effects] [--debug]\n", argv[0]);
+			return strcmp(argv[i], "--help") != 0;
+		}
+	}
+
+	/* Keep cursor visibility synchronized with the composited frame by default. */
+	setenv("WLR_NO_HARDWARE_CURSORS", "1", 0);
+	wlr_log_init(debug ? WLR_DEBUG : WLR_INFO, NULL);
+	struct sigaction reap = {.sa_handler = SIG_IGN, .sa_flags = SA_NOCLDWAIT};
+	sigaction(SIGCHLD, &reap, NULL);
+
+	struct server server = {.trace_damage = debug, .terminal = getenv("VILEWM_TERMINAL")};
+	config_defaults(&server.config);
+	bool required = config_path != NULL;
+	char *default_path = NULL;
+	if (!config_path) {
+		const char *base = getenv("XDG_CONFIG_HOME");
+		bool xdg = base && base[0] == '/';
+		if (!xdg) base = getenv("HOME");
+		if (base && *base) {
+			const char *suffix = xdg ? "/vile/wm/config.conf" : "/.config/vile/wm/config.conf";
+			default_path = malloc(strlen(base) + strlen(suffix) + 1);
+			if (!default_path) return EXIT_FAILURE;
+			strcpy(default_path, base);
+			strcat(default_path, suffix);
+			config_path = default_path;
+		}
+	}
+	bool valid = !config_path || config_load(&server.config, config_path, required || check_config);
+	if (check_config || (required && !valid)) {
+		free(default_path);
+		return valid ? EXIT_SUCCESS : EXIT_FAILURE;
+	}
+	transparency_init(&server, config_path);
+	free(default_path);
+	if (!server.terminal || !*server.terminal) server.terminal = server.config.terminal;
+	wl_list_init(&server.outputs);
+	wl_list_init(&server.views);
+	wl_list_init(&server.keyboards);
+	server.display = wl_display_create();
+	if (!server.display) {
+		transparency_finish(&server);
+		return EXIT_FAILURE;
+	}
+	struct wl_event_loop *loop = wl_display_get_event_loop(server.display);
+	int status = EXIT_FAILURE;
+	struct wl_event_source *sigint = NULL, *sigterm = NULL;
+	server.backend = wlr_backend_autocreate(loop, NULL);
+	if (!server.backend) {
+		goto cleanup;
+	}
+	server.renderer = wlr_renderer_autocreate(server.backend);
+	if (!server.renderer || !wlr_renderer_init_wl_display(server.renderer, server.display)) {
+		goto cleanup;
+	}
+	server.effects = !disable_effects && wlr_renderer_is_gles2(server.renderer);
+	server.allocator = wlr_allocator_autocreate(server.backend, server.renderer);
+	if (!server.allocator) {
+		goto cleanup;
+	}
+	wlr_compositor_create(server.display, 6, server.renderer);
+	wlr_subcompositor_create(server.display);
+	wlr_data_device_manager_create(server.display);
+	wlr_primary_selection_v1_device_manager_create(server.display);
+	wlr_viewporter_create(server.display);
+	server.layout = wlr_output_layout_create(server.display);
+	/* An opaque scene node can still contribute pixels through glass above it. */
+	if (server.effects) {
+		setenv("WLR_SCENE_DISABLE_VISIBILITY", "1", 1);
+	}
+	server.scene = wlr_scene_create();
+	server.backgrounds = wlr_scene_tree_create(&server.scene->tree);
+	server.windows = wlr_scene_tree_create(&server.scene->tree);
+	server.scene_layout = wlr_scene_attach_output_layout(server.scene, server.layout);
+	wlr_xdg_output_manager_v1_create(server.display, server.layout);
+	LISTEN(&server.backend->events.new_output, server.new_output, new_output);
+	LISTEN(&server.layout->events.change, server.layout_change, layout_change);
+	setup_shell(&server);
+	setup_input(&server);
+
+	const char *socket = wl_display_add_socket_auto(server.display);
+	if (!socket || !wlr_backend_start(server.backend)) {
+		goto cleanup;
+	}
+	setenv("WAYLAND_DISPLAY", socket, 1);
+	setenv("XDG_SESSION_TYPE", "wayland", 1);
+	sigint = wl_event_loop_add_signal(loop, SIGINT, terminate, server.display);
+	sigterm = wl_event_loop_add_signal(loop, SIGTERM, terminate, server.display);
+	wlr_log(WLR_INFO, "Wayland socket %s, shader effects %s", socket,
+		server.effects ? "enabled" : "disabled (wlroots scene renderer)");
+	if (startup) {
+		spawn(startup);
+	}
+	wl_display_run(server.display);
+	status = EXIT_SUCCESS;
+
+cleanup:
+	if (sigint) {
+		wl_event_source_remove(sigint);
+	}
+	if (sigterm) {
+		wl_event_source_remove(sigterm);
+	}
+	wl_display_destroy_clients(server.display);
+	if (server.new_output.notify) {
+		wl_list_remove(&server.new_output.link);
+		wl_list_remove(&server.new_input.link);
+		wl_list_remove(&server.layout_change.link);
+		wl_list_remove(&server.new_toplevel.link);
+		wl_list_remove(&server.new_popup.link);
+		wl_list_remove(&server.motion.link);
+		wl_list_remove(&server.absolute.link);
+		wl_list_remove(&server.button.link);
+		wl_list_remove(&server.axis.link);
+		wl_list_remove(&server.pointer_frame.link);
+		wl_list_remove(&server.swipe.link);
+		wl_list_remove(&server.cursor_request.link);
+		wl_list_remove(&server.selection.link);
+		wl_list_remove(&server.primary_selection.link);
+	}
+	if (server.backend) {
+		wlr_backend_destroy(server.backend);
+	}
+	effects_shutdown(&server);
+	if (server.cursor) {
+		wlr_cursor_destroy(server.cursor);
+		wlr_xcursor_manager_destroy(server.cursor_theme);
+	}
+	if (server.layout) {
+		wlr_output_layout_destroy(server.layout);
+	}
+	if (server.scene) {
+		wlr_scene_node_destroy(&server.scene->tree.node);
+	}
+	if (server.allocator) {
+		wlr_allocator_destroy(server.allocator);
+	}
+	if (server.renderer) {
+		wlr_renderer_destroy(server.renderer);
+	}
+	wl_display_destroy(server.display);
+	transparency_finish(&server);
+	return status;
+}
