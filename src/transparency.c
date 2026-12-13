@@ -95,7 +95,10 @@ static bool save_apps(struct server *server) {
 }
 
 float view_opacity(struct view *view) {
-	return find_app(view->server, view->xdg->app_id) ? view->server->config.opacity : 1;
+	if (find_app(view->server, view->xdg->app_id)) {
+		return view->rule.has_opacity && view->rule.opacity < 1 ? 1 : view->server->config.opacity;
+	}
+	return view->rule.has_opacity ? view->rule.opacity : 1;
 }
 
 void toggle_app_transparency(struct view *view) {

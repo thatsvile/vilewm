@@ -23,9 +23,9 @@
 #include <xkbcommon/xkbcommon.h>
 
 static struct view *hit(struct server *server, struct wlr_surface **surface,
-		double *sx, double *sy) {
+		double *sx, double *sy, struct layer_surface **layer) {
 	*surface = NULL;
-	struct wlr_scene_node *node = wlr_scene_node_at(&server->windows->node,
+	struct wlr_scene_node *node = wlr_scene_node_at(&server->scene->tree.node,
 		server->cursor->x, server->cursor->y, sx, sy);
 	if (node && node->type == WLR_SCENE_NODE_BUFFER) {
 		struct wlr_scene_surface *scene_surface =
@@ -34,10 +34,12 @@ static struct view *hit(struct server *server, struct wlr_surface **surface,
 			*surface = scene_surface->surface;
 		}
 	}
-	while (node && !node->data) {
-		node = node->parent ? &node->parent->node : NULL;
+	if (layer) *layer = layer_at_node(server, node);
+	while (node && node->parent) {
+		if (node->parent == server->windows) return node->data;
+		node = &node->parent->node;
 	}
-	return node ? node->data : NULL;
+	return NULL;
 }
 
 static void capabilities(struct server *server) {
@@ -139,38 +141,61 @@ static void drag(struct server *server) {
 	}
 }
 
-void update_pointer(struct server *server, uint32_t time) {
+static bool hover_visible(struct view *view) {
+	if (!view_is_tiled(view)) return true;
+	if (view->geometry.width <= 0) return false;
+	struct wlr_box bounds = output_work_area(view->output);
+	double width = view->geometry.width;
+	double left = view->tree->node.x;
+	double right = left + width;
+	double visible = fmax(0, fmin(right, (double)bounds.x + bounds.width) - fmax(left, bounds.x));
+	double clipped = width - visible;
+	return clipped <= 0 || (visible > 0 && 100 * clipped < width * view->server->config.hover_offscreen_limit);
+}
+
+static void position_pointer(struct server *server, uint32_t time, bool allow_hover) {
 	if (server->grabbed) {
 		drag(server);
 		return;
 	}
 	double sx = 0, sy = 0;
 	struct wlr_surface *surface;
-	hit(server, &surface, &sx, &sy);
+	struct view *view = hit(server, &surface, &sx, &sy, NULL);
+	if (allow_hover && server->config.focus_follows_mouse && view && view != server->focused &&
+			view_on_workspace(view, view->output) && !server->layer_focus &&
+			!server->grab_button && !server->seat->pointer_state.button_count &&
+			!wlr_seat_pointer_has_grab(server->seat) && hover_visible(view)) {
+		focus_view(server, view);
+	}
 	if (surface) {
 		wlr_seat_pointer_notify_enter(server->seat, surface, sx, sy);
 		wlr_seat_pointer_notify_motion(server->seat, time, sx, sy);
 	} else {
 		wlr_seat_pointer_notify_clear_focus(server->seat);
-		if (!server->default_cursor) {
-			wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, "default");
-			server->default_cursor = true;
-		}
 	}
+}
+
+void update_pointer(struct server *server, uint32_t time) {
+	/* Relayouts under a stationary pointer must not select another tile. */
+	position_pointer(server, time, false);
 }
 
 static void motion(struct wl_listener *listener, void *data) {
 	struct server *server = wl_container_of(listener, server, motion);
 	struct wlr_pointer_motion_event *event = data;
+	struct output *active = active_output(server);
 	wlr_cursor_move(server->cursor, &event->pointer->base, event->delta_x, event->delta_y);
-	update_pointer(server, event->time_msec);
+	if (active != active_output(server)) ipc_changed(server);
+	position_pointer(server, event->time_msec, true);
 }
 
 static void absolute(struct wl_listener *listener, void *data) {
 	struct server *server = wl_container_of(listener, server, absolute);
 	struct wlr_pointer_motion_absolute_event *event = data;
+	struct output *active = active_output(server);
 	wlr_cursor_warp_absolute(server->cursor, &event->pointer->base, event->x, event->y);
-	update_pointer(server, event->time_msec);
+	if (active != active_output(server)) ipc_changed(server);
+	position_pointer(server, event->time_msec, true);
 }
 
 static uint32_t mods(struct server *server) {
@@ -184,7 +209,7 @@ static bool click_in_scroll_margin(struct view *view, double x) {
 	}
 	struct server *server = view->server;
 	struct wlr_box box;
-	wlr_output_layout_get_box(server->layout, view->output->wlr, &box);
+	box = output_work_area(view->output);
 	int inset = fmin(server->config.strut + server->config.outer_gap, box.width / 2);
 	return x < box.x + inset || x >= box.x + box.width - inset;
 }
@@ -220,7 +245,13 @@ static void button(struct wl_listener *listener, void *data) {
 			!wlr_seat_pointer_has_grab(server->seat)) {
 		double sx = 0, sy = 0;
 		struct wlr_surface *surface;
-		struct view *view = hit(server, &surface, &sx, &sy);
+		struct layer_surface *layer;
+		struct view *view = hit(server, &surface, &sx, &sy, &layer);
+		if (server->layer_focus && server->layer_focus != layer) {
+			server->dismiss_serial++;
+			ipc_changed(server);
+		}
+		focus_layer_on_click(server, layer);
 		if (view) {
 			uint32_t modifiers = mods(server);
 			focus_view(server, view);
@@ -279,6 +310,8 @@ static bool binding(struct server *server, xkb_keysym_t sym, uint32_t modifiers)
 			break;
 		}
 	}
+	/* A layer prompt owns regular typing, but configured desktop commands still work. */
+	if (server->layer_focus && (!action || strncmp(action, "spawn ", 6))) return false;
 	if (!action && modifiers == WLR_MODIFIER_LOGO) {
 		switch (sym) {
 		case XKB_KEY_Return: action = "terminal"; break;
@@ -436,6 +469,53 @@ static void pointer_destroy(struct wl_listener *listener, void *data) {
 	free(pointer);
 }
 
+static struct xkb_keymap *create_keymap(const struct config *cfg) {
+	struct xkb_context *context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+	if (!context) return NULL;
+	struct xkb_rule_names names = {.layout = *cfg->keyboard ? cfg->keyboard : NULL};
+	struct xkb_keymap *keymap = xkb_keymap_new_from_names(context, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
+	xkb_context_unref(context);
+	return keymap;
+}
+
+static void set_numlock(struct wlr_keyboard *keyboard, bool enabled) {
+	xkb_mod_index_t num = xkb_keymap_mod_get_index(keyboard->keymap, XKB_MOD_NAME_NUM);
+	if (num >= 32) return;
+	struct wlr_keyboard_modifiers mods = keyboard->modifiers;
+	uint32_t mask = 1u << num;
+	uint32_t locked = enabled ? mods.locked | mask : mods.locked & ~mask;
+	wlr_keyboard_notify_modifiers(keyboard, mods.depressed, mods.latched, locked, mods.group);
+}
+
+bool reload_input(struct server *server, const struct config *next) {
+	const struct config *previous = &server->config;
+	bool layout_changed = strcmp(previous->keyboard, next->keyboard) != 0;
+	struct xkb_keymap *keymap = layout_changed ? create_keymap(next) : NULL;
+	if (layout_changed && !keymap) return false;
+	if (previous->cursor_size != next->cursor_size) {
+		struct wlr_xcursor_manager *theme = wlr_xcursor_manager_create(NULL, next->cursor_size);
+		if (!theme) {
+			xkb_keymap_unref(keymap);
+			return false;
+		}
+		if (server->default_cursor)
+			wlr_cursor_set_xcursor(server->cursor, theme, "default");
+		wlr_xcursor_manager_destroy(server->cursor_theme);
+		server->cursor_theme = theme;
+	}
+	struct keyboard *keyboard;
+	wl_list_for_each(keyboard, &server->keyboards, link) {
+		if (keymap && !wlr_keyboard_set_keymap(keyboard->wlr, keymap))
+			wlr_log(WLR_ERROR, "Cannot update keymap for %s", keyboard->wlr->base.name);
+		if (layout_changed || previous->numlock != next->numlock)
+			set_numlock(keyboard->wlr, next->numlock);
+		if (previous->repeat_rate != next->repeat_rate || previous->repeat_delay != next->repeat_delay)
+			wlr_keyboard_set_repeat_info(keyboard->wlr, next->repeat_rate, next->repeat_delay);
+	}
+	xkb_keymap_unref(keymap);
+	return true;
+}
+
 static void new_input(struct wl_listener *listener, void *data) {
 	struct server *server = wl_container_of(listener, server, new_input);
 	struct wlr_input_device *device = data;
@@ -465,22 +545,14 @@ static void new_input(struct wl_listener *listener, void *data) {
 		}
 		keyboard->wlr = wlr_keyboard_from_input_device(device);
 		keyboard->server = server;
-		struct xkb_context *context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-		struct xkb_keymap *keymap = context ?
-			xkb_keymap_new_from_names(context, &(struct xkb_rule_names){
-				.layout = *server->config.keyboard ? server->config.keyboard : NULL}, XKB_KEYMAP_COMPILE_NO_FLAGS) : NULL;
+		struct xkb_keymap *keymap = create_keymap(&server->config);
 		if (!keymap || !wlr_keyboard_set_keymap(keyboard->wlr, keymap)) {
 			xkb_keymap_unref(keymap);
-			xkb_context_unref(context);
 			free(keyboard);
 			return;
 		}
-		if (server->config.numlock) {
-			xkb_mod_index_t num = xkb_keymap_mod_get_index(keymap, XKB_MOD_NAME_NUM);
-			if (num < 32) wlr_keyboard_notify_modifiers(keyboard->wlr, 0, 0, 1u << num, 0);
-		}
+		if (server->config.numlock) set_numlock(keyboard->wlr, true);
 		xkb_keymap_unref(keymap);
-		xkb_context_unref(context);
 		wlr_keyboard_set_repeat_info(keyboard->wlr, server->config.repeat_rate, server->config.repeat_delay);
 		wl_list_insert(&server->keyboards, &keyboard->link);
 		LISTEN(&keyboard->wlr->events.key, keyboard->key, key);
@@ -489,6 +561,17 @@ static void new_input(struct wl_listener *listener, void *data) {
 		wlr_seat_set_keyboard(server->seat, keyboard->wlr);
 	}
 	capabilities(server);
+}
+
+static void pointer_focus(struct wl_listener *listener, void *data) {
+	struct server *server = wl_container_of(listener, server, pointer_focus);
+	struct wlr_seat_pointer_focus_change_event *event = data;
+	if (server->default_cursor) return;
+	if (event->old_surface && event->new_surface &&
+			wl_resource_get_client(event->old_surface->resource) ==
+				wl_resource_get_client(event->new_surface->resource)) return;
+	wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, "default");
+	server->default_cursor = true;
 }
 
 static void cursor_request(struct wl_listener *listener, void *data) {
@@ -528,6 +611,7 @@ void setup_input(struct server *server) {
 	LISTEN(&server->cursor->events.frame, server->pointer_frame, pointer_frame);
 	LISTEN(&server->cursor->events.swipe_update, server->swipe, swipe);
 	LISTEN(&server->seat->events.request_set_cursor, server->cursor_request, cursor_request);
+	LISTEN(&server->seat->pointer_state.events.focus_change, server->pointer_focus, pointer_focus);
 	LISTEN(&server->seat->events.request_set_selection, server->selection, selection);
 	LISTEN(&server->seat->events.request_set_primary_selection,
 		server->primary_selection, primary_selection);

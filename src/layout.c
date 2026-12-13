@@ -1,4 +1,6 @@
 #include "vile.h"
+#include <fnmatch.h>
+#include <string.h>
 
 #include <math.h>
 #include <stdlib.h>
@@ -22,7 +24,7 @@ static int horizontal_inset(const struct wlr_box *box, const struct config *cfg)
 }
 
 int column_available_width(struct view *view) {
-	struct wlr_box box = output_box(view->output);
+	struct wlr_box box = output_work_area(view->output);
 	return box.width - 2 * horizontal_inset(&box, &view->server->config);
 }
 
@@ -94,20 +96,68 @@ void refresh_view_opacity(struct view *view) {
 	wlr_scene_node_for_each_buffer(&view->content->node, opacity, view);
 }
 
-static void app_id_changed(struct wl_listener *listener, void *data) {
-	(void)data;
-	struct view *view = wl_container_of(listener, view, app_id);
+static void resolve_window_rule(struct view *view) {
+	struct window_rule result = {0};
+	const char *app_id = view->xdg->app_id ? view->xdg->app_id : "";
+	const char *title = view->xdg->title ? view->xdg->title : "";
+	for (int i = 0; i < view->server->config.window_rule_count; i++) {
+		const struct window_rule *rule = &view->server->config.window_rules[i];
+		if (!*rule->app_id && !*rule->title) continue;
+		if ((*rule->app_id && fnmatch(rule->app_id, app_id, 0)) ||
+				(*rule->title && fnmatch(rule->title, title, 0))) continue;
+		if (*rule->output) strcpy(result.output, rule->output);
+		if (rule->floating) result.floating = rule->floating;
+		if (rule->fullscreen) result.fullscreen = rule->fullscreen;
+		if (rule->maximized) result.maximized = rule->maximized;
+		if (rule->focus) result.focus = rule->focus;
+		if (rule->blur) result.blur = rule->blur;
+		if (rule->width) result.width = rule->width;
+		if (rule->height) result.height = rule->height;
+		if (rule->has_opacity) {
+			result.has_opacity = true;
+			result.opacity = rule->opacity;
+		}
+	}
+	view->rule = result;
+}
+
+static void place(struct view *view);
+
+void refresh_view_config(struct view *view) {
+	resolve_window_rule(view);
+	border_color(view);
+	if (view->mapped) {
+		refresh_view_opacity(view);
+		place(view);
+	}
+}
+
+static void update_window_metadata(struct view *view) {
+	ipc_changed(view->server);
 	if (view->mapped && view->output) {
+		resolve_window_rule(view);
 		refresh_view_opacity(view);
 		effects_damage_view(view);
 	}
+}
+
+static void app_id_changed(struct wl_listener *listener, void *data) {
+	(void)data;
+	struct view *view = wl_container_of(listener, view, app_id);
+	update_window_metadata(view);
+}
+
+static void title_changed(struct wl_listener *listener, void *data) {
+	(void)data;
+	struct view *view = wl_container_of(listener, view, title);
+	update_window_metadata(view);
 }
 
 static void place(struct view *view) {
 	if (!view_on_workspace(view, view->output)) {
 		return;
 	}
-	struct wlr_box bounds = output_box(view->output);
+	struct wlr_box bounds = view->fullscreened ? output_box(view->output) : output_work_area(view->output);
 	bool scrolls = !view->is_floating && !view->fullscreened && !view->maximized;
 	int x = lround(view->x - (scrolls ? view->output->scroll : 0));
 	int y = lround(view->y);
@@ -170,7 +220,7 @@ static struct output *spawn_output(struct server *server) {
 }
 
 void move_tile_preview(struct view *view, double x, double y) {
-	struct wlr_box box = output_box(view->output);
+	struct wlr_box box = output_work_area(view->output);
 	if (wlr_box_empty(&box)) return;
 	effects_damage_view(view);
 	view->x = clamp(lround(x), box.x - view->target.width + 1, box.x + box.width - 1) +
@@ -188,9 +238,14 @@ void layout_output(struct output *output) {
 		return;
 	}
 	if (output->background) {
+		float color[4];
+		background_color(&server->config, color);
+		wlr_scene_rect_set_color(output->background, color);
 		wlr_scene_rect_set_size(output->background, box.width, box.height);
 		wlr_scene_node_set_position(&output->background->node, box.x, box.y);
 	}
+	struct wlr_box full = box;
+	box = output_work_area(output);
 	const struct config *cfg = &server->config;
 	int inset = horizontal_inset(&box, cfg);
 	int vertical = fmin(cfg->outer_gap + cfg->border, (box.height - 1) / 2);
@@ -199,9 +254,12 @@ void layout_output(struct output *output) {
 	int tile = fmax(1, (available - separation) * cfg->tile_width);
 	int floating_count = 0, strip_width = 0;
 	int column_count = 0;
+	bool fullscreen = false;
 	struct view *previous = NULL, *candidate;
 	wl_list_for_each(candidate, &server->views, link) {
-		if (view_on_workspace(candidate, output) && view_is_tiled(candidate)) {
+		if (!view_on_workspace(candidate, output)) continue;
+		fullscreen |= candidate->fullscreened;
+		if (view_is_tiled(candidate)) {
 			if (!previous || !same_column(previous, candidate)) column_count++;
 			previous = candidate;
 		}
@@ -216,15 +274,15 @@ void layout_output(struct output *output) {
 			continue;
 		}
 		if (wlr_box_empty(&view->floating)) {
-			int width = fmax(1, box.width * .61);
-			int height = fmax(1, box.height * .72);
+			int width = view->rule.width ? view->rule.width : fmax(1, box.width * .61);
+			int height = view->rule.height ? view->rule.height : fmax(1, box.height * .72);
 			int offset = 28 * (floating_count % 5);
 			view->floating = (struct wlr_box){box.x + (box.width - width) / 2 + offset,
 				box.y + (box.height - height) / 2 + offset, width, height};
 		}
 		struct wlr_box target;
 		if (view->fullscreened) {
-			target = box;
+			target = full;
 		} else if (view->maximized) {
 			target = (struct wlr_box){box.x + inset, box.y + vertical,
 				available, box.height - 2 * vertical};
@@ -311,6 +369,7 @@ void layout_output(struct output *output) {
 	}
 	double limit = fmax(0, strip_width - separation - available);
 	output->scroll_goal = fmin(limit, fmax(0, output->scroll_goal));
+	update_layer_visibility(output, fullscreen);
 	wlr_output_schedule_frame(output->wlr);
 }
 
@@ -319,7 +378,7 @@ void reveal_view(struct view *view) {
 		return;
 	}
 	struct output *output = view->output;
-	struct wlr_box box = output_box(output);
+	struct wlr_box box = output_work_area(output);
 	int pad = horizontal_inset(&box, &view->server->config);
 	double left = view->target.x - box.x - pad;
 	double right = left + fmax(view->target.width, view->geometry.width) + 2 * pad - box.width;
@@ -332,6 +391,7 @@ void focus_view(struct server *server, struct view *view) {
 		return;
 	}
 	if (server->focused == view) {
+		sync_keyboard_focus(server);
 		if (view) {
 			reveal_view(view);
 		}
@@ -348,10 +408,9 @@ void focus_view(struct server *server, struct view *view) {
 		border_color(previous);
 		effects_damage_outline(previous);
 	}
-	if (!view) {
-		wlr_seat_keyboard_notify_clear_focus(server->seat);
-		return;
-	}
+	ipc_changed(server);
+	sync_keyboard_focus(server);
+	if (!view) return;
 	if (needs_raise(view)) {
 		effects_damage_view(view);
 		stack_view(view);
@@ -360,11 +419,6 @@ void focus_view(struct server *server, struct view *view) {
 	}
 	wlr_xdg_toplevel_set_activated(view->xdg, true);
 	border_color(view);
-	struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(server->seat);
-	struct wlr_keyboard_modifiers mods = {0};
-	wlr_seat_keyboard_notify_enter(server->seat, view->xdg->base->surface,
-		keyboard ? keyboard->keycodes : NULL, keyboard ? keyboard->num_keycodes : 0,
-		keyboard ? &keyboard->modifiers : &mods);
 	reveal_view(view);
 }
 
@@ -508,10 +562,38 @@ bool animate(struct output *output, double now) {
 	return moving;
 }
 
+static struct output *rule_output(struct view *view) {
+	if (!*view->rule.output) return NULL;
+	struct output *output;
+	wl_list_for_each(output, &view->server->outputs, link) {
+		if (!strcmp(output->wlr->name, view->rule.output)) return output;
+	}
+	return NULL;
+}
+
+static void opening_rules(struct view *view) {
+	resolve_window_rule(view);
+	struct output *output = rule_output(view);
+	if (output) view->output = output;
+	if (view->rule.floating) view->is_floating = view->rule.floating > 0;
+	if (view->rule.width && !view->is_floating) view->column_width = view->rule.width;
+	if (view->rule.fullscreen && view->fullscreened != (view->rule.fullscreen > 0)) {
+		view->fullscreened = view->rule.fullscreen > 0;
+		wlr_xdg_toplevel_set_fullscreen(view->xdg, view->fullscreened);
+	}
+	if (view->rule.maximized && view->maximized != (view->rule.maximized > 0)) {
+		view->maximized = view->rule.maximized > 0;
+		wlr_xdg_toplevel_set_maximized(view->xdg, view->maximized);
+	}
+	stack_view(view);
+}
+
 static void map(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct view *view = wl_container_of(listener, view, map);
+	opening_rules(view);
 	view->mapped = true;
+	ipc_changed(view->server);
 	view->focus_highlight = 0;
 	view->geometry = view->xdg->base->geometry;
 	view->positioned = false;
@@ -522,18 +604,20 @@ static void map(struct wl_listener *listener, void *data) {
 	if (view->output) {
 		view->workspace = view->output->workspace;
 		struct wlr_xdg_toplevel *parent = view->xdg->parent;
-		struct view *owner;
-		wl_list_for_each(owner, &view->server->views, link) {
-			if (owner->xdg == parent && owner->mapped && owner->output) {
-				view->output = owner->output;
-				view->workspace = owner->workspace;
-				break;
+		if (parent && !rule_output(view)) {
+			struct view *owner;
+			wl_list_for_each(owner, &view->server->views, link) {
+				if (owner->xdg == parent && owner->mapped && owner->output) {
+					view->output = owner->output;
+					view->workspace = owner->workspace;
+					break;
+				}
 			}
 		}
 		workspace_prune(view->output);
 		if (view_on_workspace(view, view->output)) {
 			layout_output(view->output);
-			focus_view(view->server, view);
+			if (view->rule.focus >= 0) focus_view(view->server, view);
 		}
 	}
 }
@@ -544,6 +628,7 @@ static void unmap(struct wl_listener *listener, void *data) {
 	struct server *server = view->server;
 	effects_damage_view(view);
 	view->mapped = false;
+	ipc_changed(view->server);
 	view->animating_size = false;
 	if (view->workspace && view->workspace->focused == view) view->workspace->focused = NULL;
 	view->workspace = NULL;
@@ -578,6 +663,7 @@ static void commit(struct wl_listener *listener, void *data) {
 		view->maximized = view->xdg->requested.maximized;
 		wlr_xdg_toplevel_set_fullscreen(view->xdg, view->fullscreened);
 		wlr_xdg_toplevel_set_maximized(view->xdg, view->maximized);
+		opening_rules(view);
 		wlr_xdg_surface_schedule_configure(view->xdg->base);
 	}
 	if (view->mapped && view->output) {
@@ -606,6 +692,7 @@ static void destroy(struct wl_listener *listener, void *data) {
 	wl_list_remove(&view->commit.link);
 	wl_list_remove(&view->destroy.link);
 	wl_list_remove(&view->app_id.link);
+	wl_list_remove(&view->title.link);
 	wl_list_remove(&view->move.link);
 	wl_list_remove(&view->resize.link);
 	wl_list_remove(&view->maximize.link);
@@ -682,6 +769,7 @@ static void new_toplevel(struct wl_listener *listener, void *data) {
 		return;
 	}
 	view->server = server;
+	view->id = ++server->next_object_id;
 	view->xdg = xdg;
 	view->requested_width = view->requested_height = -1;
 	view->tree = wlr_scene_tree_create(server->windows);
@@ -700,6 +788,7 @@ static void new_toplevel(struct wl_listener *listener, void *data) {
 	LISTEN(&surface->events.commit, view->commit, commit);
 	LISTEN(&xdg->events.destroy, view->destroy, destroy);
 	LISTEN(&xdg->events.set_app_id, view->app_id, app_id_changed);
+	LISTEN(&xdg->events.set_title, view->title, title_changed);
 	LISTEN(&xdg->events.request_move, view->move, request_move);
 	LISTEN(&xdg->events.request_resize, view->resize, request_resize);
 	LISTEN(&xdg->events.request_maximize, view->maximize, request_maximize);
@@ -709,19 +798,22 @@ static void new_toplevel(struct wl_listener *listener, void *data) {
 struct popup {
 	struct wlr_xdg_popup *xdg;
 	struct view *view;
+	struct layer_surface *layer;
 	struct wl_listener commit, destroy;
 };
 
 static void popup_commit(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct popup *popup = wl_container_of(listener, popup, commit);
-	if (!popup->xdg->base->initial_commit) {
-		return;
-	}
-	if (popup->view->output) {
-		struct wlr_box box = output_box(popup->view->output);
-		box.x -= popup->view->tree->node.x;
-		box.y -= popup->view->tree->node.y;
+	if (!popup->xdg->base->initial_commit) return;
+	struct output *output = popup->view ? popup->view->output : popup->layer->output;
+	if (output) {
+		struct wlr_scene_tree *origin = popup->view ? popup->view->tree : popup->layer->scene->tree;
+		struct wlr_box box = output_box(output);
+		int x, y;
+		wlr_scene_node_coords(&origin->node, &x, &y);
+		box.x -= x;
+		box.y -= y;
 		wlr_xdg_popup_unconstrain_from_box(popup->xdg, &box);
 	}
 	wlr_xdg_surface_schedule_configure(popup->xdg->base);
@@ -730,39 +822,53 @@ static void popup_commit(struct wl_listener *listener, void *data) {
 static void popup_destroy(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct popup *popup = wl_container_of(listener, popup, destroy);
+	popup->xdg->base->data = NULL;
 	wl_list_remove(&popup->commit.link);
 	wl_list_remove(&popup->destroy.link);
 	free(popup);
 }
 
-static void new_popup(struct wl_listener *listener, void *data) {
-	(void)listener;
-	struct wlr_xdg_popup *xdg = data;
-	struct wlr_xdg_surface *parent = xdg->parent ?
-		wlr_xdg_surface_try_from_wlr_surface(xdg->parent) : NULL;
-	if (!parent || !parent->data) {
-		wlr_xdg_popup_destroy(xdg);
-		return;
-	}
-	struct wlr_scene_tree *tree = parent->data;
-	struct wlr_scene_node *node = &tree->node;
-	while (node && !node->data) {
-		node = node->parent ? &node->parent->node : NULL;
-	}
-	if (!node) {
-		wlr_xdg_popup_destroy(xdg);
-		return;
-	}
+void create_popup(struct wlr_xdg_popup *xdg, struct wlr_scene_tree *parent,
+		struct view *view, struct layer_surface *layer) {
 	struct popup *popup = calloc(1, sizeof(*popup));
 	if (!popup) {
 		wl_resource_post_no_memory(xdg->resource);
 		return;
 	}
 	popup->xdg = xdg;
-	popup->view = node->data;
-	xdg->base->data = wlr_scene_xdg_surface_create(tree, xdg->base);
+	popup->view = view;
+	popup->layer = layer;
+	xdg->base->data = wlr_scene_xdg_surface_create(parent, xdg->base);
+	if (!xdg->base->data) {
+		free(popup);
+		wl_resource_post_no_memory(xdg->resource);
+		return;
+	}
 	LISTEN(&xdg->base->surface->events.commit, popup->commit, popup_commit);
 	LISTEN(&xdg->events.destroy, popup->destroy, popup_destroy);
+}
+
+static void new_popup(struct wl_listener *listener, void *data) {
+	struct server *server = wl_container_of(listener, server, new_popup);
+	struct wlr_xdg_popup *xdg = data;
+	/* Layer shell supplies the parent after creating the XDG popup. */
+	if (!xdg->parent) return;
+	struct wlr_xdg_surface *parent = wlr_xdg_surface_try_from_wlr_surface(xdg->parent);
+	if (!parent || !parent->data) {
+		wlr_xdg_popup_destroy(xdg);
+		return;
+	}
+	struct wlr_scene_tree *tree = parent->data;
+	struct layer_surface *layer = layer_at_node(server, &tree->node);
+	struct view *view = NULL;
+	for (struct wlr_scene_node *node = &tree->node; node->parent; node = &node->parent->node) {
+		if (node->parent == server->windows) {
+			view = node->data;
+			break;
+		}
+	}
+	if (view || layer) create_popup(xdg, tree, view, layer);
+	else wlr_xdg_popup_destroy(xdg);
 }
 
 void setup_shell(struct server *server) {

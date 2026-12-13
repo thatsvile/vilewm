@@ -7,6 +7,7 @@
 #include <time.h>
 #include <wayland-server-core.h>
 #include <wlr/types/wlr_scene.h>
+#include <wlr/types/wlr_layer_shell_v1.h>
 #include <wlr/types/wlr_xdg_shell.h>
 
 #define SHADOW 18
@@ -26,6 +27,7 @@ struct gpu_output {
 };
 
 struct workspace {
+	uint64_t id;
 	struct wl_list link;
 	struct view *focused;
 	double scroll, scroll_goal;
@@ -44,12 +46,26 @@ struct output {
 	pixman_region32_t saved_scene_damage;
 	bool separating_output_damage, needs_copy;
 	struct gpu_output gpu;
-	bool used_effects;
+	struct wlr_box usable;
+	bool used_effects, closing;
 	double scroll, scroll_goal, tick;
 	double resize_started, resize_progress;
 };
 
+struct layer_surface {
+	struct output *output;
+	struct wlr_layer_surface_v1 *wlr;
+	struct wlr_scene_tree *tree;
+	struct wlr_scene_layer_surface_v1 *scene;
+	struct wl_list link;
+	struct wl_listener commit, map, unmap, destroy, popup;
+	bool blur, mapped;
+	int corner_radius;
+};
+
 struct view {
+	uint64_t id;
+	struct window_rule rule;
 	struct server *server;
 	struct output *output;
 	struct workspace *workspace;
@@ -57,7 +73,7 @@ struct view {
 	struct wlr_scene_tree *tree, *content;
 	struct wlr_scene_rect *border;
 	struct wl_list link;
-	struct wl_listener map, unmap, commit, destroy, move, resize, maximize, fullscreen, app_id;
+	struct wl_listener map, unmap, commit, destroy, move, resize, maximize, fullscreen, app_id, title;
 	bool mapped, fullscreened, maximized, positioned;
 	struct wlr_box floating, target, geometry;
 	bool is_floating;
@@ -84,7 +100,12 @@ struct server {
 	struct wlr_renderer *renderer;
 	struct wlr_allocator *allocator;
 	struct wlr_scene *scene;
-	struct wlr_scene_tree *backgrounds, *windows;
+	struct wlr_scene_tree *backgrounds, *windows, *layers[4];
+	struct wl_list layer_surfaces;
+	struct wl_listener new_layer;
+	struct layer_surface *layer_focus, *layer_on_demand;
+	struct ipc *ipc;
+	uint64_t next_object_id, dismiss_serial;
 	struct wlr_scene_rect *drop_indicator;
 	uint64_t next_column;
 	struct wlr_output_layout *layout;
@@ -107,7 +128,7 @@ struct server {
 	struct wl_list transparent_apps;
 	struct wl_listener new_output, layout_change, new_toplevel, new_popup, new_input;
 	struct wl_listener motion, absolute, button, axis, pointer_frame, swipe;
-	struct wl_listener cursor_request, selection, primary_selection;
+	struct wl_listener cursor_request, pointer_focus, selection, primary_selection;
 };
 
 double monotime(void);
@@ -147,8 +168,26 @@ float view_opacity(struct view *view);
 void refresh_view_opacity(struct view *view);
 void scroll_output(struct output *output, double delta);
 bool animate(struct output *output, double now);
+bool workspace_activate(struct output *output, struct workspace *target, struct view *moving);
+bool setup_layers(struct server *server);
+void arrange_layers(struct output *output);
+void update_layer_visibility(struct output *output, bool fullscreen);
+void close_output_layers(struct output *output);
+struct wlr_box output_work_area(struct output *output);
+struct layer_surface *layer_at_node(struct server *server, struct wlr_scene_node *node);
+void focus_layer_on_click(struct server *server, struct layer_surface *layer);
+void sync_keyboard_focus(struct server *server);
+void create_popup(struct wlr_xdg_popup *xdg, struct wlr_scene_tree *parent,
+	struct view *view, struct layer_surface *layer);
+void ipc_init(struct server *server, const char *wayland_socket);
+void ipc_finish(struct server *server);
+void ipc_changed(struct server *server);
 void setup_shell(struct server *server);
 void setup_input(struct server *server);
+bool reload_input(struct server *server, const struct config *next);
+void refresh_view_config(struct view *view);
+void refresh_layer_rule(struct layer_surface *layer);
+void background_color(const struct config *cfg, float color[static 4]);
 void update_pointer(struct server *server, uint32_t time);
 void start_grab(struct view *view, uint32_t edges, uint32_t button);
 void effects_damage_view(struct view *view);

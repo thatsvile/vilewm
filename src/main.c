@@ -34,6 +34,11 @@ void spawn(const char *command) {
 	} else if (child == 0) {
 		struct sigaction action = {.sa_handler = SIG_DFL};
 		sigaction(SIGCHLD, &action, NULL);
+		sigset_t signals;
+		sigemptyset(&signals);
+		sigaddset(&signals, SIGINT);
+		sigaddset(&signals, SIGTERM);
+		sigprocmask(SIG_UNBLOCK, &signals, NULL);
 		setsid();
 		execl("/bin/sh", "sh", "-c", command, (char *)NULL);
 		_exit(127);
@@ -128,6 +133,7 @@ static void destroy_output(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct output *output = wl_container_of(listener, output, destroy);
 	struct server *server = output->server;
+	close_output_layers(output);
 	wl_list_remove(&output->link);
 	wl_list_remove(&output->frame.link);
 	wl_list_remove(&output->request_state.link);
@@ -158,6 +164,10 @@ static void destroy_output(struct wl_listener *listener, void *data) {
 		wlr_scene_node_destroy(&output->background->node);
 	}
 	if (next) {
+		if (server->focused && server->focused->output == next) {
+			next->workspace->focused = server->focused;
+			server->workspace_output = next;
+		}
 		workspace_prune(next);
 		layout_output(next);
 	} else if (server->focused && !server->focused->output) {
@@ -165,6 +175,7 @@ static void destroy_output(struct wl_listener *listener, void *data) {
 	}
 	workspace_finish(output);
 	free(output);
+	ipc_changed(server);
 }
 
 static void layout_change(struct wl_listener *listener, void *data) {
@@ -173,6 +184,7 @@ static void layout_change(struct wl_listener *listener, void *data) {
 	struct output *output;
 	wl_list_for_each(output, &server->outputs, link) {
 		if (wlr_output_layout_get(server->layout, output->wlr)) {
+			arrange_layers(output);
 			layout_output(output);
 		}
 	}
@@ -182,10 +194,18 @@ static void request_state(struct wl_listener *listener, void *data) {
 	struct output *output = wl_container_of(listener, output, request_state);
 	struct wlr_output_event_request_state *event = data;
 	if (wlr_output_commit_state(output->wlr, event->state)) {
+		arrange_layers(output);
 		layout_output(output);
 		wlr_damage_ring_add_whole(&output->scene->damage_ring);
 		wlr_output_schedule_frame(output->wlr);
 	}
+}
+
+void background_color(const struct config *cfg, float color[static 4]) {
+	color[0] = cfg->has_background ? cfg->background[0] : .048f;
+	color[1] = cfg->has_background ? cfg->background[1] : .063f;
+	color[2] = cfg->has_background ? cfg->background[2] : .096f;
+	color[3] = 1;
 }
 
 static void new_output(struct wl_listener *listener, void *data) {
@@ -263,7 +283,8 @@ static void new_output(struct wl_listener *listener, void *data) {
 		return;
 	}
 	wlr_scene_output_layout_add_output(server->scene_layout, entry, output->scene);
-	const float color[4] = {0.048f, 0.063f, 0.096f, 1};
+	float color[4];
+	background_color(&server->config, color);
 	output->background = wlr_scene_rect_create(server->backgrounds, 1, 1, color);
 	wlr_damage_ring_init(&output->gpu.history);
 	wl_list_insert(server->outputs.prev, &output->link);
@@ -279,6 +300,7 @@ static void new_output(struct wl_listener *listener, void *data) {
 		}
 	}
 	workspace_prune(output);
+	arrange_layers(output);
 	layout_output(output);
 	wlr_output_schedule_frame(wlr);
 	wlr_log(WLR_INFO, "Enabled output %s", wlr->name);
@@ -319,6 +341,60 @@ void cycle_repaint_mode(struct server *server) {
 		wlr_damage_ring_add_whole(&output->scene->damage_ring);
 		wlr_output_schedule_frame(output->wlr);
 	}
+}
+
+struct config_reload {
+	struct server *server;
+	struct config_files files;
+	struct wl_event_source *timer;
+	const char *path;
+	bool pending;
+};
+
+static int reload_config(void *data) {
+	struct config_reload *reload = data;
+	wl_event_source_timer_update(reload->timer, 200);
+	if (!config_files_changed(&reload->files)) {
+		reload->pending = false;
+		return 0;
+	}
+	/* Give editors and direct cache writes a turn to finish. */
+	if (!reload->pending) {
+		reload->pending = true;
+		return 0;
+	}
+
+	struct config next;
+	struct config_files files = {0};
+	config_defaults(&next);
+	bool valid = config_load(&next, reload->path, true, &files);
+	if (config_files_changed(&files)) {
+		config_files_finish(&files);
+		return 0;
+	}
+	config_files_finish(&reload->files);
+	reload->files = files;
+	reload->pending = false;
+	struct server *server = reload->server;
+	if (!valid || !reload_input(server, &next)) {
+		wlr_log(WLR_ERROR, "Keeping previous VileWM config after error in %s", reload->path);
+		return 0;
+	}
+
+	server->config = next;
+	struct view *view;
+	wl_list_for_each(view, &server->views, link) refresh_view_config(view);
+	struct layer_surface *layer;
+	wl_list_for_each(layer, &server->layer_surfaces, link) refresh_layer_rule(layer);
+	struct output *output;
+	wl_list_for_each(output, &server->outputs, link) {
+		layout_output(output);
+		wlr_damage_ring_add_whole(&output->scene->damage_ring);
+		wlr_output_schedule_frame(output->wlr);
+	}
+	if (server->focused) reveal_view(server->focused);
+	wlr_log(WLR_INFO, "Reloaded VileWM config from %s", reload->path);
+	return 0;
 }
 
 int main(int argc, char **argv) {
@@ -366,19 +442,25 @@ int main(int argc, char **argv) {
 			config_path = default_path;
 		}
 	}
-	bool valid = !config_path || config_load(&server.config, config_path, required || check_config);
+	struct config_reload reload = {.server = &server, .path = config_path};
+	bool valid = !config_path ||
+		config_load(&server.config, config_path, required || check_config, &reload.files);
 	if (check_config || (required && !valid)) {
+		config_files_finish(&reload.files);
 		free(default_path);
 		return valid ? EXIT_SUCCESS : EXIT_FAILURE;
 	}
+	if (!valid) config_defaults(&server.config);
 	transparency_init(&server, config_path);
-	free(default_path);
 	if (!server.terminal || !*server.terminal) server.terminal = server.config.terminal;
 	wl_list_init(&server.outputs);
 	wl_list_init(&server.views);
 	wl_list_init(&server.keyboards);
+	wl_list_init(&server.layer_surfaces);
 	server.display = wl_display_create();
 	if (!server.display) {
+		config_files_finish(&reload.files);
+		free(default_path);
 		transparency_finish(&server);
 		return EXIT_FAILURE;
 	}
@@ -410,10 +492,15 @@ int main(int argc, char **argv) {
 	}
 	server.scene = wlr_scene_create();
 	server.backgrounds = wlr_scene_tree_create(&server.scene->tree);
+	server.layers[0] = wlr_scene_tree_create(&server.scene->tree);
+	server.layers[1] = wlr_scene_tree_create(&server.scene->tree);
 	server.windows = wlr_scene_tree_create(&server.scene->tree);
 	const float drop_color[] = {.26f, .72f, .95f, .96f};
 	server.drop_indicator = wlr_scene_rect_create(&server.scene->tree, 1, 1, drop_color);
 	wlr_scene_node_set_enabled(&server.drop_indicator->node, false);
+	server.layers[2] = wlr_scene_tree_create(&server.scene->tree);
+	server.layers[3] = wlr_scene_tree_create(&server.scene->tree);
+	if (!setup_layers(&server)) goto cleanup;
 	server.scene_layout = wlr_scene_attach_output_layout(server.scene, server.layout);
 	wlr_xdg_output_manager_v1_create(server.display, server.layout);
 	LISTEN(&server.backend->events.new_output, server.new_output, new_output);
@@ -427,17 +514,27 @@ int main(int argc, char **argv) {
 	}
 	setenv("WAYLAND_DISPLAY", socket, 1);
 	setenv("XDG_SESSION_TYPE", "wayland", 1);
+	setenv("XDG_CURRENT_DESKTOP", "VileWM", 1);
+	ipc_init(&server, socket);
 	sigint = wl_event_loop_add_signal(loop, SIGINT, terminate, server.display);
 	sigterm = wl_event_loop_add_signal(loop, SIGTERM, terminate, server.display);
 	wlr_log(WLR_INFO, "Wayland socket %s, shader effects %s", socket,
 		server.effects ? "enabled" : "disabled (wlroots scene renderer)");
-	if (startup) {
-		spawn(startup);
+	if (!startup && *server.config.startup) startup = server.config.startup;
+	if (startup) spawn(startup);
+	if (reload.path) {
+		reload.timer = wl_event_loop_add_timer(loop, reload_config, &reload);
+		if (reload.timer) wl_event_source_timer_update(reload.timer, 200);
+		else wlr_log(WLR_ERROR, "Cannot watch configuration %s", reload.path);
 	}
 	wl_display_run(server.display);
 	status = EXIT_SUCCESS;
 
 cleanup:
+	if (reload.timer) wl_event_source_remove(reload.timer);
+	config_files_finish(&reload.files);
+	free(default_path);
+	ipc_finish(&server);
 	if (sigint) {
 		wl_event_source_remove(sigint);
 	}
@@ -445,6 +542,7 @@ cleanup:
 		wl_event_source_remove(sigterm);
 	}
 	wl_display_destroy_clients(server.display);
+	if (server.new_layer.notify) wl_list_remove(&server.new_layer.link);
 	if (server.new_output.notify) {
 		wl_list_remove(&server.new_output.link);
 		wl_list_remove(&server.new_input.link);
@@ -458,6 +556,7 @@ cleanup:
 		wl_list_remove(&server.pointer_frame.link);
 		wl_list_remove(&server.swipe.link);
 		wl_list_remove(&server.cursor_request.link);
+		wl_list_remove(&server.pointer_focus.link);
 		wl_list_remove(&server.selection.link);
 		wl_list_remove(&server.primary_selection.link);
 	}

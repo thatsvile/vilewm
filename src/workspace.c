@@ -11,6 +11,7 @@ bool view_on_workspace(const struct view *view, const struct output *output) {
 static struct workspace *append_workspace(struct output *output) {
 	struct workspace *workspace = calloc(1, sizeof(*workspace));
 	if (workspace) {
+		workspace->id = ++output->server->next_object_id;
 		wl_list_insert(output->workspaces.prev, &workspace->link);
 	}
 	return workspace;
@@ -45,6 +46,7 @@ static bool occupied(struct output *output, struct workspace *workspace) {
 }
 
 void workspace_prune(struct output *output) {
+	ipc_changed(output->server);
 	struct workspace *keep = NULL, *workspace, *next;
 	if (!occupied(output, output->workspace)) {
 		keep = output->workspace;
@@ -83,6 +85,19 @@ void workspace_step(struct server *server, int direction, bool move) {
 		return;
 	}
 	struct workspace *to = wl_container_of(link, to, link);
+	workspace_activate(output, to, moving);
+}
+
+bool workspace_activate(struct output *output, struct workspace *to, struct view *moving) {
+	struct server *server = output->server;
+	if (server->grabbed) return false;
+	struct workspace *from = output->workspace;
+	if (from == to) {
+		server->workspace_output = output;
+		focus_view(server, to->focused);
+		ipc_changed(server);
+		return true;
+	}
 	struct view *view;
 	wl_list_for_each(view, &server->views, link) {
 		if (view_on_workspace(view, output)) {
@@ -130,4 +145,5 @@ void workspace_step(struct server *server, int direction, bool move) {
 	update_pointer(server, (uint32_t)(uint64_t)(monotime() * 1000));
 	wlr_damage_ring_add_whole(&output->scene->damage_ring);
 	wlr_output_schedule_frame(output->wlr);
+	return true;
 }

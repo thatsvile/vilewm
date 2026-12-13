@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <xkbcommon/xkbcommon.h>
 
 struct monitor_config {
@@ -18,15 +19,49 @@ struct key_config {
 	char action[256];
 };
 
+/* Unset flags are zero. Otherwise they hold 1 (true) or -1 (false). */
+struct window_rule {
+	char name[64], app_id[128], title[128], output[64];
+	int floating, fullscreen, maximized, focus, blur;
+	int width, height;
+	float opacity;
+	bool has_opacity;
+};
+
+struct layer_rule {
+	char namespace[128];
+	int blur;
+	int corner_radius;
+};
+
 struct config {
 	int passes, inner_gap, outer_gap, strut, border, corner_radius, cursor_size, repeat_rate, repeat_delay, monitor_count, key_count;
 	float offset, opacity, tile_width;
-	float active[3], inactive[3];
-	bool shadows, center_single, touchpad, numlock;
+	float active[3], inactive[3], background[3];
+	bool has_background;
+	bool shadows, center_single, touchpad, numlock, focus_follows_mouse;
+	int hover_offscreen_limit;
 	char keyboard[64], terminal[256];
 	struct monitor_config monitors[16];
 	struct key_config keys[128];
+	char startup[512];
+	struct window_rule window_rules[32];
+	struct layer_rule layer_rules[32];
+	int window_rule_count, layer_rule_count;
 };
+struct config_file {
+	char *path;
+	struct stat stamp;
+	bool exists;
+};
+
+struct config_files {
+	struct config_file entries[64];
+	size_t count;
+};
+
+void config_files_finish(struct config_files *files);
+bool config_files_changed(const struct config_files *files);
 void config_defaults(struct config *cfg);
-bool config_load(struct config *cfg, const char *path, bool required);
+bool config_load(struct config *cfg, const char *path, bool required, struct config_files *files);
 #endif

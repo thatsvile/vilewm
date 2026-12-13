@@ -7,8 +7,12 @@ xdg = custom_target('xdg-shell header',
   input: protocols.get_variable(pkgconfig: 'pkgdatadir') / 'stable/xdg-shell/xdg-shell.xml',
   output: 'xdg-shell-protocol.h',
   command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'])
-executable('vilewm', ['src/main.c', 'src/layout.c', 'src/input.c', 'src/effects.c', 'src/config.c', 'src/transparency.c', 'src/workspace.c', 'src/columns.c', xdg],
+layer_shell = custom_target('layer shell header',
+  input: 'protocols/wlr-layer-shell-unstable-v1.xml',
+  output: 'wlr-layer-shell-unstable-v1-protocol.h',
+  command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'])
+executable('vilewm', ['src/main.c', 'src/layout.c', 'src/input.c', 'src/effects.c', 'src/config.c', 'src/transparency.c', 'src/workspace.c', 'src/columns.c', 'src/layer.c', 'src/ipc.c', xdg, layer_shell],
   c_args: ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L'],
   dependencies: [wlr, wayland, dependency('xkbcommon'), dependency('pixman-1'),
-    dependency('libinput'), dependency('egl'), dependency('glesv2'), meson.get_compiler('c').find_library('m')],
+    dependency('libinput'), dependency('json-c'), dependency('egl'), dependency('glesv2'), meson.get_compiler('c').find_library('m')],
   install: true)

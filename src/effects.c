@@ -62,6 +62,7 @@ static const char decoration_source[] = SHAPE
 	"    gl_FragColor = vec4(0., 0., 0., max(0., a)); return;\n"
 	"  }\n"
 	"  vec2 uv = pixel/frame;\n"
+	"  if (params.x > 6.5) { vec4 sample = texture2D(tex, uv); float a = coverage(distanceToEdge(pixel)); gl_FragColor = sample * a; return; }\n"
 	"  if (params.x > 5.5) { gl_FragColor = vec4(color.rgb * color.a, color.a); return; }\n"
 	"  if (params.x > 3.5) {\n"
 	"    vec2 d = (params.x < 4.5 ? vec2(params.w, 0.) : vec2(0., params.w)) / frame;\n"
@@ -313,6 +314,12 @@ static bool glass_view(struct output *output, struct view *view) {
 		!view->fullscreened && !wlr_box_empty(&view->geometry);
 }
 
+static struct wlr_box layer_bounds(struct output *output, struct layer_surface *layer) {
+	struct wlr_scene_node *node = &layer->scene->tree->node;
+	struct wlr_surface *surface = layer->wlr->surface;
+	return pixels(output, node->x, node->y, surface->current.width, surface->current.height);
+}
+
 static void grow(pixman_region32_t *result, const pixman_region32_t *source, int radius) {
 	int count;
 	pixman_box32_t *rects = pixman_region32_rectangles(source, &count);
@@ -323,43 +330,54 @@ static void grow(pixman_region32_t *result, const pixman_region32_t *source, int
 	}
 }
 
-/* A lower layer affects glass only inside the tile's rounded-rectangle bounds. */
-static void propagate(struct output *output, pixman_region32_t *damage) {
-	int radius = blur_radius(output);
-	struct wlr_scene_node *node;
-	wl_list_for_each(node, &output->server->windows->children, link) {
-		struct view *view = node->data;
-		if (!glass_view(output, view)) {
-			continue;
-		}
-		struct wlr_box box = glass_bounds(output, view);
-		pixman_region32_t affected;
-		pixman_region32_init(&affected);
-		grow(&affected, damage, radius);
+static void blur_damage(pixman_region32_t *region, struct wlr_box box, int radius, bool samples) {
+	if (wlr_box_empty(&box)) return;
+	pixman_region32_t affected;
+	pixman_region32_init(&affected);
+	if (samples) {
+		pixman_region32_intersect_rect(&affected, region, box.x, box.y, box.width, box.height);
+		grow(region, &affected, radius);
+	} else {
+		grow(&affected, region, radius);
 		pixman_region32_intersect_rect(&affected, &affected, box.x, box.y, box.width, box.height);
-		pixman_region32_union(damage, damage, &affected);
-		pixman_region32_fini(&affected);
+		pixman_region32_union(region, region, &affected);
+	}
+	pixman_region32_fini(&affected);
+}
+
+static void blur_tree_damage(struct output *output, struct wlr_scene_tree *tree,
+		pixman_region32_t *region, bool samples) {
+	int radius = blur_radius(output);
+	if (!radius) return;
+	struct wl_list *head = &tree->children;
+	for (struct wl_list *link = samples ? head->prev : head->next; link != head;
+			link = samples ? link->prev : link->next) {
+		struct wlr_scene_node *node = wl_container_of(link, node, link);
+		if (!node->enabled) continue;
+		if (tree == output->server->windows) {
+			struct view *view = node->data;
+			if (glass_view(output, view) && view->rule.blur >= 0)
+				blur_damage(region, glass_bounds(output, view), radius, samples);
+		} else {
+			struct layer_surface *layer = node->data;
+			if (layer->output == output && layer->blur)
+				blur_damage(region, layer_bounds(output, layer), radius, samples);
+		}
 	}
 }
 
-/* Walk back through glass layers to find every pixel the final redraw samples. */
+static void blur_scene_damage(struct output *output, pixman_region32_t *region, bool samples) {
+	struct server *server = output->server;
+	struct wlr_scene_tree *order[] = {
+		server->layers[0], server->layers[1], server->windows, server->layers[2], server->layers[3],
+	};
+	for (int i = 0; i < 5; i++) blur_tree_damage(output, order[samples ? 4 - i : i], region, samples);
+}
+
 static void dependencies(struct output *output, pixman_region32_t *work,
 		const pixman_region32_t *damage) {
 	pixman_region32_copy(work, damage);
-	int radius = blur_radius(output);
-	struct wlr_scene_node *node;
-	wl_list_for_each_reverse(node, &output->server->windows->children, link) {
-		struct view *view = node->data;
-		if (!glass_view(output, view)) {
-			continue;
-		}
-		struct wlr_box box = glass_bounds(output, view);
-		pixman_region32_t samples;
-		pixman_region32_init(&samples);
-		pixman_region32_intersect_rect(&samples, work, box.x, box.y, box.width, box.height);
-		grow(work, &samples, radius);
-		pixman_region32_fini(&samples);
-	}
+	blur_scene_damage(output, work, true);
 	pixman_region32_intersect_rect(work, work, 0, 0, output->wlr->width, output->wlr->height);
 }
 
@@ -422,7 +440,7 @@ static void surface_buffer(struct wlr_scene_buffer *buffer, int x, int y, void *
 	if (!scene) {
 		return;
 	}
-	bool body = wlr_surface_get_root_surface(scene->surface) == layer->view->xdg->base->surface;
+	bool body = layer->view && wlr_surface_get_root_surface(scene->surface) == layer->view->xdg->base->surface;
 	struct wlr_texture *texture = wlr_surface_get_texture(scene->surface);
 	if (!texture || !wlr_texture_is_gles2(texture)) {
 		return;
@@ -474,7 +492,7 @@ static void surface_buffer(struct wlr_scene_buffer *buffer, int x, int y, void *
 	glTexParameteri(attrs.target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 	glTexParameteri(attrs.target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 	draw(&layer->output->gpu, p, &rect, &layer->mask,
-		layer->output->server->config.corner_radius * layer->output->wlr->scale, params, NULL, uv, layer->motion, layer->work);
+		mask ? layer->output->server->config.corner_radius * layer->output->wlr->scale : 0, params, NULL, uv, layer->motion, layer->work);
 	glBindTexture(attrs.target, 0);
 }
 
@@ -516,6 +534,43 @@ static void blur_snapshot(struct output *output, const pixman_region32_t *region
 	glEnable(GL_BLEND);
 }
 
+static void sample_backdrop(struct output *output, const struct wlr_box *bounds,
+		const pixman_region32_t *work, bool blur) {
+	pixman_region32_t copy, visible;
+	pixman_region32_init(&copy);
+	pixman_region32_init(&visible);
+	pixman_region32_intersect_rect(&visible, work, bounds->x, bounds->y, bounds->width, bounds->height);
+	grow(&copy, &visible, blur ? blur_radius(output) : 0);
+	pixman_region32_intersect(&copy, &copy, work);
+	int count;
+	pixman_box32_t *rects = pixman_region32_rectangles(&copy, &count);
+	glBindTexture(GL_TEXTURE_2D, output->gpu.sample_texture);
+	for (int i = 0; i < count; i++) {
+		int x = rects[i].x1, y = rects[i].y1;
+		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, x, y, x, y, rects[i].x2 - x, rects[i].y2 - y);
+	}
+	if (blur) blur_snapshot(output, &copy);
+	pixman_region32_fini(&copy);
+	pixman_region32_fini(&visible);
+}
+
+static void paint_layers(struct output *output, int z, const pixman_region32_t *work) {
+	struct wlr_scene_node *node;
+	wl_list_for_each(node, &output->server->layers[z]->children, link) {
+		struct layer_surface *surface = node->data;
+		if (!node->enabled || surface->output != output) continue;
+		struct wlr_box box = layer_bounds(output, surface);
+		if (surface->blur && output->server->config.passes && !wlr_box_empty(&box)) {
+			sample_backdrop(output, &box, work, true);
+			const float params[4] = {7, 0, 0, 0};
+			draw(&output->gpu, &decoration, &box, &box,
+				surface->corner_radius * output->wlr->scale, params, NULL, NULL, NULL, work);
+		}
+		struct layer layer = {.output = output, .work = work};
+		wlr_scene_node_for_each_buffer(node, surface_buffer, &layer);
+	}
+}
+
 static void paint_view(struct output *output, struct view *view, const pixman_region32_t *work) {
 	struct gpu_output *gpu = &output->gpu;
 	struct wlr_box mask = view_box(output, view);
@@ -532,26 +587,8 @@ static void paint_view(struct output *output, struct view *view, const pixman_re
 		int radius = output->server->config.corner_radius;
 		struct wlr_box border = outset(mask, ceil(width * scale));
 		struct wlr_box shadow = outset(mask, ceil(SHADOW * scale));
-		pixman_region32_t copy, visible;
-		pixman_region32_init(&copy);
-		pixman_region32_init(&visible);
 		struct wlr_box coverage = glass_bounds(output, view);
-		pixman_region32_intersect_rect(&visible, work, coverage.x, coverage.y,
-			coverage.width, coverage.height);
-		grow(&copy, &visible, blur_radius(output));
-		pixman_region32_intersect(&copy, &copy, work);
-		int count;
-		pixman_box32_t *rects = pixman_region32_rectangles(&copy, &count);
-		glBindTexture(GL_TEXTURE_2D, gpu->sample_texture);
-		for (int i = 0; i < count; i++) {
-			int x = rects[i].x1;
-			int y = rects[i].y1;
-			glCopyTexSubImage2D(GL_TEXTURE_2D, 0, x, y, x, y,
-				rects[i].x2 - x, rects[i].y2 - rects[i].y1);
-		}
-		blur_snapshot(output, &copy);
-		pixman_region32_fini(&copy);
-		pixman_region32_fini(&visible);
+		sample_backdrop(output, &coverage, work, view->rule.blur >= 0);
 
 		const float darkness[4] = {0, 0, 0, .57f * view->alpha};
 		const float shadow_params[4] = {1, 0, 0, scale};
@@ -581,11 +618,16 @@ static void paint_scene(struct output *output, const pixman_region32_t *work) {
 	glDisable(GL_CULL_FACE);
 	glEnable(GL_SCISSOR_TEST);
 	glDisable(GL_BLEND);
-	const float background[4] = {0};
-	draw(gpu, &decoration, &screen, &screen, 0, background, NULL, NULL, NULL, work);
+	float background[4];
+	const struct config *cfg = &output->server->config;
+	background_color(cfg, background);
+	const float params[4] = {cfg->has_background ? 6 : 0};
+	draw(gpu, &decoration, &screen, &screen, 0, params, background, NULL, NULL, work);
 
 	glEnable(GL_BLEND);
 	glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+	paint_layers(output, ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND, work);
+	paint_layers(output, ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM, work);
 	struct wlr_scene_node *node;
 	wl_list_for_each(node, &output->server->windows->children, link) {
 		struct view *view = node->data;
@@ -601,6 +643,9 @@ static void paint_scene(struct output *output, const pixman_region32_t *work) {
 		const float params[] = {6, 0, 0, 0};
 		draw(gpu, &decoration, &marker, &marker, 0, params, indicator->color, NULL, NULL, work);
 	}
+
+	paint_layers(output, ZWLR_LAYER_SHELL_V1_LAYER_TOP, work);
+	paint_layers(output, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, work);
 
 	glDisable(GL_BLEND);
 }
@@ -707,7 +752,7 @@ bool effects_frame(struct output *output) {
 	pixman_region32_init(&repaint);
 	pixman_region32_init(&work);
 	pixman_region32_intersect_rect(&damage, &scene_damage->current, 0, 0, wlr->width, wlr->height);
-	propagate(output, &damage);
+	blur_scene_damage(output, &damage, false);
 	bool want_cache = output->server->repaint_mode == DAMAGE_CACHE;
 	bool new_cache = want_cache && !gpu->cache_fbo && !gpu->cache_failed;
 	if (new_cache && !ensure_cache(gpu)) {
