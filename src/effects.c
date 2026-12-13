@@ -62,6 +62,7 @@ static const char decoration_source[] = SHAPE
 	"    gl_FragColor = vec4(0., 0., 0., max(0., a)); return;\n"
 	"  }\n"
 	"  vec2 uv = pixel/frame;\n"
+	"  if (params.x > 5.5) { gl_FragColor = vec4(color.rgb * color.a, color.a); return; }\n"
 	"  if (params.x > 3.5) {\n"
 	"    vec2 d = (params.x < 4.5 ? vec2(params.w, 0.) : vec2(0., params.w)) / frame;\n"
 	"    gl_FragColor = texture2D(tex, uv) * .4\n"
@@ -421,6 +422,7 @@ static void surface_buffer(struct wlr_scene_buffer *buffer, int x, int y, void *
 	if (!scene) {
 		return;
 	}
+	bool body = wlr_surface_get_root_surface(scene->surface) == layer->view->xdg->base->surface;
 	struct wlr_texture *texture = wlr_surface_get_texture(scene->surface);
 	if (!texture || !wlr_texture_is_gles2(texture)) {
 		return;
@@ -456,7 +458,6 @@ static void surface_buffer(struct wlr_scene_buffer *buffer, int x, int y, void *
 		uv[i] = (src.x + src.width * corners[buffer->transform][i]) / texture->width;
 		uv[i + 1] = (src.y + src.height * corners[buffer->transform][i + 1]) / texture->height;
 	}
-	bool body = wlr_surface_get_root_surface(scene->surface) == layer->view->xdg->base->surface;
 	bool mask = body && !layer->view->fullscreened;
 	float alpha = mask ? view_opacity(layer->view) * layer->view->alpha : 1;
 	const float params[4] = {mask, alpha, !attrs.has_alpha, 0};
@@ -565,7 +566,7 @@ static void paint_view(struct output *output, struct view *view, const pixman_re
 		draw(gpu, &decoration, &glass_quad, &border, (radius ? radius + width : 0) * scale,
 			glass_params, color, NULL, motion, work);
 	}
-	struct layer layer = {output, view, work, mask, motion};
+	struct layer layer = {.output = output, .view = view, .work = work, .mask = mask, .motion = motion};
 	wlr_scene_node_for_each_buffer(&view->tree->node, surface_buffer, &layer);
 }
 
@@ -591,6 +592,14 @@ static void paint_scene(struct output *output, const pixman_region32_t *work) {
 		if (node->enabled && view->output == output) {
 			paint_view(output, view, work);
 		}
+	}
+
+	struct wlr_scene_rect *indicator = output->server->drop_indicator;
+	if (indicator && indicator->node.enabled) {
+		struct wlr_box marker = pixels(output, indicator->node.x, indicator->node.y,
+			indicator->width, indicator->height);
+		const float params[] = {6, 0, 0, 0};
+		draw(gpu, &decoration, &marker, &marker, 0, params, indicator->color, NULL, NULL, work);
 	}
 
 	glDisable(GL_BLEND);

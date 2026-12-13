@@ -15,6 +15,7 @@
 #include <wlr/types/wlr_data_device.h>
 #include <wlr/types/wlr_keyboard.h>
 #include <wlr/types/wlr_pointer.h>
+#include <wlr/types/wlr_output_layout.h>
 #include <wlr/types/wlr_primary_selection.h>
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_xcursor_manager.h>
@@ -52,16 +53,21 @@ static void capabilities(struct server *server) {
 
 void start_grab(struct view *view, uint32_t edges, uint32_t button) {
 	struct server *server = view->server;
-	if (!view->mapped || !view->output || !view->is_floating || view->fullscreened ||
+	if (!view_on_workspace(view, view->output) || view->fullscreened ||
 			view->maximized || server->grabbed) {
 		return;
 	}
 	focus_view(server, view);
 	server->grabbed = view;
+	server->tile_drag_moved = false;
 	server->grab_box = (struct wlr_box){view->tree->node.x, view->tree->node.y,
 		view->geometry.width, view->geometry.height};
 	server->grab_x = server->cursor->x;
 	server->grab_y = server->cursor->y;
+	server->grab_centered = edges && column_is_centered(view);
+	if (!view->is_floating && (edges & WLR_EDGE_BOTTOM) && column_last_row(view)) {
+		edges = (edges & ~WLR_EDGE_BOTTOM) | WLR_EDGE_TOP;
+	}
 	server->grab_edges = edges;
 	server->grab_button = button;
 	if (edges) {
@@ -75,6 +81,29 @@ static void drag(struct server *server) {
 	int dx = lround(server->cursor->x - server->grab_x);
 	int dy = lround(server->cursor->y - server->grab_y);
 	uint32_t edges = server->grab_edges;
+	if (!view->is_floating) {
+		if (edges) {
+			int width = 0, height = 0;
+			if (edges & (WLR_EDGE_LEFT | WLR_EDGE_RIGHT)) {
+				int delta = (edges & WLR_EDGE_LEFT) ? -dx : dx;
+				if (server->grab_centered) {
+					int to_full = column_available_width(view) - box.width;
+					delta = fmin(2 * delta, delta + to_full / 2);
+				}
+				width = fmax(80, box.width + delta);
+			}
+			if (edges & (WLR_EDGE_TOP | WLR_EDGE_BOTTOM))
+				height = fmax(50, box.height + ((edges & WLR_EDGE_TOP) ? -dy : dy));
+			resize_view(view, width, height);
+		} else {
+			if (!server->tile_drag_moved && hypot(dx, dy) < 6) return;
+			server->tile_drag_moved = true;
+			move_view_to_output(view, pointer_output(server));
+			move_tile_preview(view, box.x + dx, box.y + dy);
+			update_tile_drop(view, false);
+		}
+		return;
+	}
 	if (!edges) {
 		box.x += dx;
 		box.y += dy;
@@ -102,7 +131,12 @@ static void drag(struct server *server) {
 		box.height = height;
 	}
 	view->floating = box;
-	layout_output(view->output);
+	struct output *destination = edges ? NULL : pointer_output(server);
+	if (destination && destination != view->output) {
+		move_view_to_output(view, destination);
+	} else {
+		layout_output(view->output);
+	}
 }
 
 void update_pointer(struct server *server, uint32_t time) {
@@ -144,6 +178,17 @@ static uint32_t mods(struct server *server) {
 	return keyboard ? wlr_keyboard_get_modifiers(keyboard) : 0;
 }
 
+static bool click_in_scroll_margin(struct view *view, double x) {
+	if (!view_on_workspace(view, view->output) || !view_is_tiled(view)) {
+		return false;
+	}
+	struct server *server = view->server;
+	struct wlr_box box;
+	wlr_output_layout_get_box(server->layout, view->output->wlr, &box);
+	int inset = fmin(server->config.strut + server->config.outer_gap, box.width / 2);
+	return x < box.x + inset || x >= box.x + box.width - inset;
+}
+
 static void button(struct wl_listener *listener, void *data) {
 	struct server *server = wl_container_of(listener, server, button);
 	struct wlr_pointer_button_event *event = data;
@@ -161,6 +206,10 @@ static void button(struct wl_listener *listener, void *data) {
 		server->grabbed = NULL;
 		if (server->grab_edges) {
 			wlr_xdg_toplevel_set_resizing(view->xdg, false);
+		} else if (!view->is_floating) {
+			if (server->tile_drag_moved) update_tile_drop(view, true);
+			clear_tile_drop(server);
+			layout_output(view->output);
 		}
 		if (consumed) {
 			update_pointer(server, event->time_msec);
@@ -173,8 +222,15 @@ static void button(struct wl_listener *listener, void *data) {
 		struct wlr_surface *surface;
 		struct view *view = hit(server, &surface, &sx, &sy);
 		if (view) {
+			uint32_t modifiers = mods(server);
 			focus_view(server, view);
-			if ((mods(server) & WLR_MODIFIER_LOGO) &&
+			if (event->button == BTN_LEFT && !(modifiers & WLR_MODIFIER_LOGO) &&
+					!server->seat->pointer_state.button_count &&
+					click_in_scroll_margin(view, server->cursor->x)) {
+				server->grab_button = event->button;
+				return;
+			}
+			if ((modifiers & WLR_MODIFIER_LOGO) &&
 					(event->button == BTN_LEFT || event->button == BTN_RIGHT)) {
 				start_grab(view, event->button == BTN_LEFT ? 0 :
 					WLR_EDGE_RIGHT | WLR_EDGE_BOTTOM, event->button);
@@ -230,6 +286,8 @@ static bool binding(struct server *server, xkb_keysym_t sym, uint32_t modifiers)
 		case XKB_KEY_a: action = "toggle-window-floating"; break;
 		case XKB_KEY_Left: case XKB_KEY_h: action = "focus-left"; break;
 		case XKB_KEY_Right: case XKB_KEY_l: action = "focus-right"; break;
+		case XKB_KEY_Up: action = "focus-row-up"; break;
+		case XKB_KEY_Down: action = "focus-row-down"; break;
 		case XKB_KEY_f: action = "fullscreen"; break;
 		case XKB_KEY_q: action = "close"; break;
 		}
@@ -248,6 +306,26 @@ static bool binding(struct server *server, xkb_keysym_t sym, uint32_t modifiers)
 		if (sym == XKB_KEY_Left) action = "move-to-workspace-left";
 		if (sym == XKB_KEY_Right) action = "move-to-workspace-right";
 	}
+	if (!action && (modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT) ||
+			modifiers == (WLR_MODIFIER_ALT | WLR_MODIFIER_SHIFT))) {
+		if (sym == XKB_KEY_Left) action = modifiers & WLR_MODIFIER_ALT ? "tile-left" : "stack-left";
+		if (sym == XKB_KEY_Right) action = modifiers & WLR_MODIFIER_ALT ? "tile-right" : "stack-right";
+		if (modifiers & WLR_MODIFIER_LOGO) {
+			if (sym == XKB_KEY_Up) action = "tile-up";
+			if (sym == XKB_KEY_Down) action = "tile-down";
+		}
+	}
+	if (!action && modifiers == WLR_MODIFIER_ALT) {
+		if (sym == XKB_KEY_x) action = "cycle-column-width";
+		if (sym == XKB_KEY_Up) action = "focus-row-up";
+		if (sym == XKB_KEY_Down) action = "focus-row-down";
+	}
+	if (!action && modifiers == (WLR_MODIFIER_CTRL | WLR_MODIFIER_ALT)) {
+		if (sym == XKB_KEY_Left) action = "shrink-width";
+		if (sym == XKB_KEY_Right) action = "grow-width";
+		if (sym == XKB_KEY_Up) action = "shrink-height";
+		if (sym == XKB_KEY_Down) action = "grow-height";
+	}
 	if (!action || !strcmp(action, "none")) return false;
 	if (!strncmp(action, "spawn ", 6)) spawn(action + 6);
 	else if (!strcmp(action, "terminal")) spawn(server->terminal);
@@ -260,8 +338,24 @@ static bool binding(struct server *server, xkb_keysym_t sym, uint32_t modifiers)
 	else if (!strcmp(action, "workspace-right")) workspace_step(server, 1, false);
 	else if (!strcmp(action, "move-to-workspace-left")) workspace_step(server, -1, true);
 	else if (!strcmp(action, "move-to-workspace-right")) workspace_step(server, 1, true);
-	else if (!strcmp(action, "focus-left")) focus_step(server, -1);
-	else if (!strcmp(action, "focus-right")) focus_step(server, 1);
+	else if (!strcmp(action, "cycle-column-width")) cycle_column_width(server->focused);
+	else if (!strcmp(action, "focus-row-up")) focus_stack_row(server->focused, -1);
+	else if (!strcmp(action, "focus-row-down")) focus_stack_row(server->focused, 1);
+	else if (!strcmp(action, "tile-left")) move_tile(server->focused, -1, 0, false);
+	else if (!strcmp(action, "tile-right")) move_tile(server->focused, 1, 0, false);
+	else if (!strcmp(action, "stack-left")) move_tile(server->focused, -1, 0, true);
+	else if (!strcmp(action, "stack-right")) move_tile(server->focused, 1, 0, true);
+	else if (!strcmp(action, "tile-up")) move_tile(server->focused, 0, -1, false);
+	else if (!strcmp(action, "tile-down")) move_tile(server->focused, 0, 1, false);
+	else if (server->focused && (!strncmp(action, "shrink-", 7) || !strncmp(action, "grow-", 5))) {
+		struct view *view = server->focused;
+		bool width = strstr(action, "width") != NULL;
+		int delta = *action == 's' ? -50 : 50;
+		resize_view(view, width ? fmax(1, view->target.width + delta) : 0,
+			width ? 0 : fmax(1, view->target.height + delta));
+	}
+	else if (!strcmp(action, "focus-left")) focus_column(server, -1);
+	else if (!strcmp(action, "focus-right")) focus_column(server, 1);
 	else if (!strcmp(action, "quit")) wl_display_terminate(server->display);
 	else if (!strcmp(action, "toggle-transparency")) toggle_app_transparency(server->focused);
 	else if (!strcmp(action, "diagnostics")) cycle_repaint_mode(server);

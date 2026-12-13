@@ -93,6 +93,10 @@ void workspace_step(struct server *server, int direction, bool move) {
 	if (moving) {
 		if (from->focused == moving) from->focused = NULL;
 		moving->workspace = to;
+		moving->column = 0;
+		moving->stack_height = 0;
+		wl_list_remove(&moving->link);
+		wl_list_insert(server->views.prev, &moving->link);
 		moving->positioned = false;
 	}
 	from->scroll = output->scroll;

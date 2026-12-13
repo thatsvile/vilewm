@@ -43,6 +43,7 @@ static bool bind(struct config *cfg, char *key, const char *value) {
 	}
 	if (!part || !(item.sym = xkb_keysym_to_lower(xkb_keysym_from_name(part, XKB_KEYSYM_CASE_INSENSITIVE)))) return false;
 	const char *actions[] = {"terminal", "toggle-layout", "toggle-spawn-mode", "toggle-window-floating", "focus-left", "focus-right",
+		"cycle-column-width", "focus-row-up", "focus-row-down", "tile-left", "tile-right", "stack-left", "stack-right", "tile-up", "tile-down", "shrink-width", "grow-width", "shrink-height", "grow-height",
 		"workspace-left", "workspace-right", "move-to-workspace-left", "move-to-workspace-right",
 		"fullscreen", "toggle-transparency", "close", "quit", "diagnostics", "none"};
 	bool valid = !strncmp(value, "spawn ", 6) && value[6];

@@ -21,16 +21,22 @@ static int horizontal_inset(const struct wlr_box *box, const struct config *cfg)
 	return fmin(cfg->strut + cfg->outer_gap + cfg->border, (box->width - 1) / 2);
 }
 
-static bool scrolls(const struct view *view) {
+int column_available_width(struct view *view) {
+	struct wlr_box box = output_box(view->output);
+	return box.width - 2 * horizontal_inset(&box, &view->server->config);
+}
+
+bool view_is_tiled(const struct view *view) {
 	return !view->is_floating && !view->fullscreened && !view->maximized;
 }
 
 static void configure(struct view *view, int width, int height) {
-	if (view->requested_width != width || view->requested_height != height) {
-		view->requested_width = width;
-		view->requested_height = height;
-		wlr_xdg_toplevel_set_size(view->xdg, width, height);
+	if (view->requested_width == width && view->requested_height == height) {
+		return;
 	}
+	view->requested_width = width;
+	view->requested_height = height;
+	wlr_xdg_toplevel_set_size(view->xdg, width, height);
 }
 
 void outline_color(const struct config *cfg, double focus, float color[static 4]) {
@@ -45,24 +51,26 @@ static void border_color(struct view *view) {
 	wlr_scene_rect_set_color(view->border, color);
 }
 
-/* All scrolling nodes precede all floating nodes in scene order. */
+/* Scene order is shared by both renderers and pointer hit testing. */
+static int stack_priority(const struct view *view) {
+	return view->fullscreened ? 2 : view->is_floating ? 1 : 0;
+}
+
 static void stack_view(struct view *view) {
-	struct wlr_scene_node *node = &view->tree->node;
-	if (!view->is_floating) {
-		struct wlr_scene_node *sibling;
-		wl_list_for_each(sibling, &view->server->windows->children, link) {
-			struct view *other = sibling->data;
-			if (other->is_floating) {
-				wlr_scene_node_place_below(node, sibling);
-				return;
-			}
+	struct wlr_scene_node *node = &view->tree->node, *sibling;
+	int priority = stack_priority(view);
+	wl_list_for_each(sibling, &view->server->windows->children, link) {
+		struct view *other = sibling->data;
+		if (stack_priority(other) > priority) {
+			wlr_scene_node_place_below(node, sibling);
+			return;
 		}
 	}
 	wlr_scene_node_raise_to_top(node);
 }
 
 static bool needs_raise(struct view *view) {
-	if (view->is_floating) {
+	if (view->is_floating || view->fullscreened) {
 		return true;
 	}
 	struct view *other;
@@ -124,6 +132,55 @@ static void place(struct view *view) {
 	wlr_scene_node_for_each_buffer(&view->content->node, opacity, view);
 }
 
+void move_view_to_output(struct view *view, struct output *destination) {
+	struct output *source = view->output;
+	if (!destination || destination == source) {
+		return;
+	}
+	effects_damage_view(view);
+	view->animating_size = false;
+	clear_tile_drop(view->server);
+	if (view->workspace && view->workspace->focused == view) {
+		view->workspace->focused = NULL;
+	}
+	view->output = destination;
+	view->workspace = destination->workspace;
+	if (!view->is_floating) {
+		view->column = 0;
+		view->column_width = view->stack_height = view->width_preset = 0;
+		view->floating = (struct wlr_box){0};
+		wl_list_remove(&view->link);
+		wl_list_insert(view->server->views.prev, &view->link);
+	}
+	if (view->server->focused == view) {
+		destination->workspace->focused = view;
+		view->server->workspace_output = destination;
+	}
+	if (source) {
+		workspace_prune(source);
+		layout_output(source);
+	}
+	workspace_prune(destination);
+	layout_output(destination);
+}
+
+static struct output *spawn_output(struct server *server) {
+	struct output *output = pointer_output(server);
+	return output ? output : active_output(server);
+}
+
+void move_tile_preview(struct view *view, double x, double y) {
+	struct wlr_box box = output_box(view->output);
+	if (wlr_box_empty(&box)) return;
+	effects_damage_view(view);
+	view->x = clamp(lround(x), box.x - view->target.width + 1, box.x + box.width - 1) +
+		view->output->scroll;
+	view->y = clamp(lround(y), box.y - view->target.height + 1, box.y + box.height - 1);
+	stack_view(view);
+	place(view);
+	effects_damage_view(view);
+}
+
 void layout_output(struct output *output) {
 	struct server *server = output->server;
 	struct wlr_box box = output_box(output);
@@ -141,11 +198,18 @@ void layout_output(struct output *output) {
 	int available = box.width - 2 * inset;
 	int tile = fmax(1, (available - separation) * cfg->tile_width);
 	int floating_count = 0, strip_width = 0;
-	int tiled_count = 0;
-	struct view *candidate;
+	int column_count = 0;
+	struct view *previous = NULL, *candidate;
 	wl_list_for_each(candidate, &server->views, link) {
-		if (view_on_workspace(candidate, output) && scrolls(candidate)) tiled_count++;
+		if (view_on_workspace(candidate, output) && view_is_tiled(candidate)) {
+			if (!previous || !same_column(previous, candidate)) column_count++;
+			previous = candidate;
+		}
 	}
+	struct view *column = NULL;
+	int column_x = 0, column_width = 0, remaining_height = 0, remaining_rows = 0;
+	int row_y = 0, remaining_weight = 0, minimum_height = 0;
+	bool resize_changed = false;
 	struct view *view;
 	wl_list_for_each(view, &server->views, link) {
 		if (!view_on_workspace(view, output)) {
@@ -166,29 +230,70 @@ void layout_output(struct output *output) {
 				available, box.height - 2 * vertical};
 		} else if (view->is_floating) {
 			target = view->floating;
-			target.x = clamp(target.x, box.x - target.width + 40, box.x + box.width - 40);
-			target.y = clamp(target.y, box.y, box.y + (int)fmax(0, box.height - 40));
+			if (server->grabbed != view || server->grab_edges) {
+				target.x = clamp(target.x, box.x - target.width + 40, box.x + box.width - 40);
+				target.y = clamp(target.y, box.y, box.y + (int)fmax(0, box.height - 40));
+			}
 		} else {
-			int minimum = view->xdg->current.min_width;
-			int width = fmax(tile, minimum);
-			int occupied_width = fmax(width, view->geometry.width);
-			target = (struct wlr_box){box.x + inset + strip_width, box.y + vertical,
-				width, box.height - 2 * vertical};
-			if (tiled_count == 1 && cfg->center_single && occupied_width < available)
-				target.x = box.x + (box.width - occupied_width) / 2;
-			strip_width += occupied_width + separation;
+			if (!column || !same_column(column, view)) {
+				column = view;
+				column_width = view->column_width ? view->column_width : tile;
+				int occupied_width = column_width;
+				remaining_rows = remaining_weight = minimum_height = 0;
+				wl_list_for_each(candidate, &server->views, link) {
+					if (!view_on_workspace(candidate, output) || !view_is_tiled(candidate) ||
+							!same_column(column, candidate)) continue;
+					column_width = fmax(column_width, candidate->xdg->current.min_width);
+					occupied_width = fmax(occupied_width, candidate->geometry.width);
+					remaining_rows++;
+					minimum_height += fmax(1, candidate->xdg->current.min_height);
+					remaining_weight += candidate->stack_height > 0 ? candidate->stack_height : 100;
+				}
+				occupied_width = fmax(occupied_width, column_width);
+				column_x = box.x + inset + strip_width;
+				if (column_count == 1 && cfg->center_single && occupied_width < available)
+					column_x = box.x + (box.width - occupied_width) / 2;
+				strip_width += occupied_width + separation;
+				remaining_height = fmax(minimum_height, box.height - 2 * vertical - (remaining_rows - 1) * separation);
+				row_y = box.y + vertical;
+			}
+			int weight = view->stack_height > 0 ? view->stack_height : 100;
+			int minimum = fmax(1, view->xdg->current.min_height);
+			minimum_height -= minimum;
+			int height = clamp((int)((double)remaining_height * weight / remaining_weight),
+				minimum, remaining_height - minimum_height);
+			target = (struct wlr_box){column_x, row_y, column_width, height};
+			row_y += height + separation;
+			remaining_height -= height;
+			remaining_weight -= weight;
 		}
 		if (view->is_floating) {
 			floating_count++;
 		}
+		bool direct_resize = server->grabbed && server->grab_edges &&
+			(server->grabbed == view || (view_is_tiled(view) &&
+			view_is_tiled(server->grabbed) && same_column(view, server->grabbed)));
+		bool size_changed = target.width != view->target.width || target.height != view->target.height;
+		resize_changed |= size_changed && server->animate_resize;
+		if (server->animate_resize && view->requested_width > 0 && size_changed &&
+				!view->animating_size) {
+			view->animated_width = view->geometry.width > 0 ? view->geometry.width : view->requested_width;
+			view->animated_height = view->geometry.height > 0 ? view->geometry.height : view->requested_height;
+			view->animating_size = true;
+		}
 		view->target = target;
-		configure(view, target.width, target.height);
+		if (direct_resize || view->fullscreened || view->maximized) {
+			view->animating_size = false;
+		}
+		if (!view->animating_size) {
+			configure(view, target.width, target.height);
+		}
 		uint32_t edges = !view->is_floating && !view->fullscreened ?
 			WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT : 0;
 		if (view->xdg->scheduled.tiled != edges) {
 			wlr_xdg_toplevel_set_tiled(view->xdg, edges);
 		}
-		if (!view->positioned || server->grabbed == view || view->fullscreened) {
+		if (!view->positioned || direct_resize || (server->grabbed == view && view->is_floating) || view->fullscreened) {
 			effects_damage_view(view);
 			view->x = target.x;
 			view->y = target.y;
@@ -200,12 +305,16 @@ void layout_output(struct output *output) {
 			effects_damage_view(view);
 		}
 	}
+	if (resize_changed) {
+		output->resize_started = monotime();
+		output->resize_progress = 0;
+	}
 	double limit = fmax(0, strip_width - separation - available);
 	output->scroll_goal = fmin(limit, fmax(0, output->scroll_goal));
 	wlr_output_schedule_frame(output->wlr);
 }
 
-static void reveal(struct view *view) {
+void reveal_view(struct view *view) {
 	if (!view->output || view->is_floating || view->fullscreened || view->maximized) {
 		return;
 	}
@@ -224,7 +333,7 @@ void focus_view(struct server *server, struct view *view) {
 	}
 	if (server->focused == view) {
 		if (view) {
-			reveal(view);
+			reveal_view(view);
 		}
 		return;
 	}
@@ -256,7 +365,7 @@ void focus_view(struct server *server, struct view *view) {
 	wlr_seat_keyboard_notify_enter(server->seat, view->xdg->base->surface,
 		keyboard ? keyboard->keycodes : NULL, keyboard ? keyboard->num_keycodes : 0,
 		keyboard ? &keyboard->modifiers : &mods);
-	reveal(view);
+	reveal_view(view);
 }
 
 void focus_step(struct server *server, int direction) {
@@ -282,6 +391,7 @@ void toggle_window_floating(struct view *view) {
 	}
 	struct server *server = view->server;
 	if (server->grabbed == view) {
+		clear_tile_drop(server);
 		if (server->grab_edges) {
 			wlr_xdg_toplevel_set_resizing(view->xdg, false);
 		}
@@ -292,9 +402,13 @@ void toggle_window_floating(struct view *view) {
 		view->x += view->is_floating ? view->output->scroll : -view->output->scroll;
 	}
 	view->is_floating = !view->is_floating;
+	view->column = 0;
+	view->column_width = view->stack_height = view->width_preset = 0;
+	wl_list_remove(&view->link);
+	wl_list_insert(server->views.prev, &view->link);
 	stack_view(view);
 	layout_output(view->output);
-	reveal(view);
+	reveal_view(view);
 }
 
 void scroll_output(struct output *output, double delta) {
@@ -317,11 +431,20 @@ bool animate(struct output *output, double now) {
 	}
 	output->tick = now;
 	double factor = 1 - exp(-16 * dt);
+	double layout_factor = factor;
+	if (output->resize_started) {
+		/* Synchronize client resize, surrounding tiles, and scroll. */
+		double progress = fmin(1, fmax(0, (now - output->resize_started) / .13));
+		double tail = (1 - progress) / (1 - output->resize_progress);
+		layout_factor = 1 - tail * tail * tail;
+		output->resize_progress = progress;
+		if (progress >= 1) output->resize_started = 0;
+	}
 	double old_scroll = output->scroll;
 	double remaining = output->scroll_goal - old_scroll;
 	/* Keep the eased tail advancing on the physical pixel grid. Otherwise
 	 * rounding can hold a frame, then move by one pixel several frames later. */
-	double step = fmax(fabs(remaining) * factor, 1 / output->wlr->scale);
+	double step = fmax(fabs(remaining) * layout_factor, 1 / output->wlr->scale);
 	output->scroll = fabs(remaining) <= step ? output->scroll_goal :
 		old_scroll + copysign(step, remaining);
 	bool moving = output->scroll != output->scroll_goal;
@@ -330,8 +453,19 @@ bool animate(struct output *output, double now) {
 		if (!view_on_workspace(view, output)) {
 			continue;
 		}
-		double x = approach(view->x, view->target.x, factor);
-		double y = approach(view->y, view->target.y, factor);
+		if (output->server->grabbed == view && !output->server->grab_edges && view_is_tiled(view)) {
+			continue;
+		}
+		if (view->animating_size) {
+			view->animated_width = approach(view->animated_width, view->target.width, layout_factor);
+			view->animated_height = approach(view->animated_height, view->target.height, layout_factor);
+			configure(view, lround(view->animated_width), lround(view->animated_height));
+			view->animating_size = view->animated_width != view->target.width ||
+				view->animated_height != view->target.height;
+			moving |= view->animating_size;
+		}
+		double x = approach(view->x, view->target.x, layout_factor);
+		double y = approach(view->y, view->target.y, layout_factor);
 		double alpha = view->alpha + (1 - view->alpha) * factor;
 		if (alpha > .994) {
 			alpha = 1;
@@ -382,7 +516,7 @@ static void map(struct wl_listener *listener, void *data) {
 	view->geometry = view->xdg->base->geometry;
 	view->positioned = false;
 	if (!view->output) {
-		view->output = active_output(view->server);
+		view->output = spawn_output(view->server);
 	}
 	view->alpha = view->server->effects && !view->fullscreened ? .12 : 1;
 	if (view->output) {
@@ -410,10 +544,12 @@ static void unmap(struct wl_listener *listener, void *data) {
 	struct server *server = view->server;
 	effects_damage_view(view);
 	view->mapped = false;
+	view->animating_size = false;
 	if (view->workspace && view->workspace->focused == view) view->workspace->focused = NULL;
 	view->workspace = NULL;
 	view->requested_width = view->requested_height = -1;
 	if (server->grabbed == view) {
+		clear_tile_drop(server);
 		server->grabbed = NULL;
 	}
 	wlr_scene_node_set_enabled(&view->tree->node, false);
@@ -427,7 +563,7 @@ static void unmap(struct wl_listener *listener, void *data) {
 		workspace_prune(view->output);
 		layout_output(view->output);
 		if (server->focused && server->focused->output == view->output) {
-			reveal(server->focused);
+			reveal_view(server->focused);
 		}
 	}
 }
@@ -436,8 +572,9 @@ static void commit(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct view *view = wl_container_of(listener, view, commit);
 	if (view->xdg->base->initial_commit) {
-		view->output = active_output(view->server);
+		view->output = spawn_output(view->server);
 		view->fullscreened = view->xdg->requested.fullscreen;
+		stack_view(view);
 		view->maximized = view->xdg->requested.maximized;
 		wlr_xdg_toplevel_set_fullscreen(view->xdg, view->fullscreened);
 		wlr_xdg_toplevel_set_maximized(view->xdg, view->maximized);
@@ -450,9 +587,9 @@ static void commit(struct wl_listener *listener, void *data) {
 			effects_damage_view(view);
 			bool width_changed = geometry.width != view->geometry.width;
 			view->geometry = geometry;
-			if (width_changed && scrolls(view) && view_on_workspace(view, view->output)) {
+			if (width_changed && view_is_tiled(view) && view_on_workspace(view, view->output)) {
 				layout_output(view->output);
-				if (view->server->focused == view) reveal(view);
+				if (view->server->focused == view) reveal_view(view);
 			}
 			place(view);
 			effects_damage_view(view);
@@ -463,6 +600,7 @@ static void commit(struct wl_listener *listener, void *data) {
 static void destroy(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct view *view = wl_container_of(listener, view, destroy);
+	view->animating_size = false;
 	wl_list_remove(&view->map.link);
 	wl_list_remove(&view->unmap.link);
 	wl_list_remove(&view->commit.link);
@@ -517,13 +655,15 @@ void set_fullscreen(struct view *view, bool fullscreen) {
 		return;
 	}
 	effects_damage_view(view);
+	view->animating_size = false;
 	view->fullscreened = fullscreen;
+	stack_view(view);
 	wlr_xdg_toplevel_set_fullscreen(view->xdg, view->fullscreened);
 	if (view->output && view->mapped) {
 		view->positioned = false;
 		layout_output(view->output);
 		focus_view(view->server, view);
-		reveal(view);
+		reveal_view(view);
 	}
 }
 

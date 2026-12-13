@@ -70,7 +70,17 @@ static void frame(struct wl_listener *listener, void *data) {
 	if (!output->wlr->enabled) {
 		return;
 	}
-	bool moving = animate(output, monotime());
+	bool was_scrolling = output->scroll != output->scroll_goal;
+	double now = monotime();
+	bool moving = animate(output, now);
+	struct server *server = output->server;
+	if (was_scrolling && output->scroll == output->scroll_goal &&
+			!server->grabbed && !server->grab_button &&
+			!server->seat->pointer_state.button_count && !wlr_seat_pointer_has_grab(server->seat) &&
+			pointer_output(server) == output) {
+		update_pointer(server, (uint32_t)(uint64_t)(now * 1000));
+		wlr_seat_pointer_notify_frame(server->seat);
+	}
 	bool use_effects = output->server->effects &&
 		output->server->repaint_mode != SCENE_REFERENCE &&
 		output->wlr->transform == WL_OUTPUT_TRANSFORM_NORMAL;
@@ -128,6 +138,10 @@ static void destroy_output(struct wl_listener *listener, void *data) {
 	struct output *next = wl_list_empty(&server->outputs) ? NULL :
 		wl_container_of(server->outputs.next, next, link);
 	if (server->workspace_output == output) server->workspace_output = next;
+	if (server->grabbed && server->grabbed->output == output) {
+		clear_tile_drop(server);
+		server->grabbed = NULL;
+	}
 	struct view *view;
 	wl_list_for_each(view, &server->views, link) {
 		if (view->output == output) {
@@ -397,6 +411,9 @@ int main(int argc, char **argv) {
 	server.scene = wlr_scene_create();
 	server.backgrounds = wlr_scene_tree_create(&server.scene->tree);
 	server.windows = wlr_scene_tree_create(&server.scene->tree);
+	const float drop_color[] = {.26f, .72f, .95f, .96f};
+	server.drop_indicator = wlr_scene_rect_create(&server.scene->tree, 1, 1, drop_color);
+	wlr_scene_node_set_enabled(&server.drop_indicator->node, false);
 	server.scene_layout = wlr_scene_attach_output_layout(server.scene, server.layout);
 	wlr_xdg_output_manager_v1_create(server.display, server.layout);
 	LISTEN(&server.backend->events.new_output, server.new_output, new_output);
