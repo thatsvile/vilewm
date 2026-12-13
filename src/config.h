@@ -34,11 +34,17 @@ struct layer_rule {
 	int corner_radius;
 };
 
+enum decoration_mode { DECORATION_APPLICATION, DECORATION_VILEWM, DECORATION_NONE };
+
 struct config {
 	int passes, inner_gap, outer_gap, strut, border, corner_radius, cursor_size, repeat_rate, repeat_delay, monitor_count, key_count;
 	float offset, opacity, tile_width;
 	float active[3], inactive[3], background[3];
 	bool has_background;
+	enum decoration_mode decorations;
+	int title_height, title_padding, title_font_size;
+	char title_font[128];
+	float title_focused_text[3], title_unfocused_text[3];
 	bool shadows, center_single, touchpad, numlock, focus_follows_mouse;
 	int hover_offscreen_limit;
 	char keyboard[64], terminal[256];

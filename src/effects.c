@@ -259,7 +259,7 @@ static struct wlr_box outset(struct wlr_box box, int amount) {
 static struct wlr_box glass_bounds(struct output *output, struct view *view) {
 	float scale = output->wlr->scale;
 	/* Outline width, maximum subpixel displacement, and coverage fringe. */
-	return outset(view_box(output, view), ceil(output->server->config.border * scale) + ceil(.5 * scale) + 2);
+	return outset(view_box(output, view), ceil(decoration_border(&output->server->config) * scale) + ceil(.5 * scale) + 2);
 }
 
 static int blur_radius(struct output *output) {
@@ -275,7 +275,10 @@ void effects_damage_view(struct view *view) {
 	struct output *output = view->output;
 	struct wlr_box box = view_box(output, view);
 	struct wlr_box screen = {0, 0, output->wlr->width, output->wlr->height};
-	box = outset(box, ceil(fmax(SHADOW, view->server->config.border) * output->wlr->scale) + 2);
+	box = outset(box, ceil(fmax(SHADOW, decoration_border(&view->server->config)) * output->wlr->scale) + 2);
+	int title = ceil(titlebar_height(view) * output->wlr->scale);
+	box.y -= title;
+	box.height += title;
 	struct wlr_box clipped;
 	if (wlr_box_intersection(&clipped, &box, &screen)) {
 		wlr_damage_ring_add_box(&output->scene->damage_ring, &clipped);
@@ -290,7 +293,7 @@ void effects_damage_outline(struct view *view) {
 		return;
 	}
 	struct wlr_box box = glass_bounds(output, view);
-	int fringe = ceil((4 + output->server->config.corner_radius + output->server->config.border) * output->wlr->scale) + 2;
+	int fringe = ceil((4 + output->server->config.corner_radius + decoration_border(&output->server->config)) * output->wlr->scale) + 2;
 	int horizontal = fmin(fringe, box.height);
 	int vertical = fmin(fringe, box.width);
 	struct wlr_box edges[] = {
@@ -437,11 +440,11 @@ struct layer {
 static void surface_buffer(struct wlr_scene_buffer *buffer, int x, int y, void *data) {
 	struct layer *layer = data;
 	struct wlr_scene_surface *scene = wlr_scene_surface_try_from_buffer(buffer);
-	if (!scene) {
-		return;
-	}
-	bool body = layer->view && wlr_surface_get_root_surface(scene->surface) == layer->view->xdg->base->surface;
-	struct wlr_texture *texture = wlr_surface_get_texture(scene->surface);
+	struct view *view = layer->view;
+	bool body = scene && view &&
+		wlr_surface_get_root_surface(scene->surface) == view->xdg->base->surface;
+	struct wlr_texture *texture = scene ? wlr_surface_get_texture(scene->surface) :
+		view && buffer == view->titlebar ? view->title_texture : NULL;
 	if (!texture || !wlr_texture_is_gles2(texture)) {
 		return;
 	}
@@ -452,7 +455,7 @@ static void surface_buffer(struct wlr_scene_buffer *buffer, int x, int y, void *
 		return;
 	}
 	int w = buffer->dst_width, h = buffer->dst_height;
-	if (w <= 0 || h <= 0) {
+	if (scene && (w <= 0 || h <= 0)) {
 		w = scene->surface->current.width;
 		h = scene->surface->current.height;
 	}
@@ -583,7 +586,7 @@ static void paint_view(struct output *output, struct view *view, const pixman_re
 			round((view->tree->node.y - output->scene->y) * scale),
 	};
 	if (glass_view(output, view)) {
-		int width = output->server->config.border;
+		int width = decoration_border(&output->server->config);
 		int radius = output->server->config.corner_radius;
 		struct wlr_box border = outset(mask, ceil(width * scale));
 		struct wlr_box shadow = outset(mask, ceil(SHADOW * scale));
@@ -596,8 +599,11 @@ static void paint_view(struct output *output, struct view *view, const pixman_re
 			draw(gpu, &decoration, &shadow, &mask, radius * scale,
 				shadow_params, darkness, NULL, motion, work);
 		float color[4];
-		outline_color(&output->server->config, view->focus_highlight, color);
+		bool titlebar = titlebar_height(view) > 0;
+		double focus = titlebar ? view == output->server->focused : view->focus_highlight;
+		outline_color(&output->server->config, focus, color);
 		if (!width) color[3] = 0;
+		else if (titlebar) color[3] = 1;
 		const float glass_params[4] = {2, view->alpha, width * scale, scale};
 		struct wlr_box glass_quad = outset(border, 1);
 		draw(gpu, &decoration, &glass_quad, &border, (radius ? radius + width : 0) * scale,

@@ -71,6 +71,10 @@ struct view {
 	struct workspace *workspace;
 	struct wlr_xdg_toplevel *xdg;
 	struct wlr_scene_tree *tree, *content;
+	struct wlr_scene_buffer *titlebar;
+	struct wlr_texture *title_texture;
+	int title_width, title_height, title_pixel_width, title_pixel_height;
+	bool title_dirty;
 	struct wlr_scene_rect *border;
 	struct wl_list link;
 	struct wl_listener map, unmap, commit, destroy, move, resize, maximize, fullscreen, app_id, title;
@@ -101,7 +105,8 @@ struct server {
 	struct wlr_allocator *allocator;
 	struct wlr_scene *scene;
 	struct wlr_scene_tree *backgrounds, *windows, *layers[4];
-	struct wl_list layer_surfaces;
+	struct wl_list layer_surfaces, decorations;
+	struct wl_listener new_decoration;
 	struct wl_listener new_layer;
 	struct layer_surface *layer_focus, *layer_on_demand;
 	struct ipc *ipc;
@@ -182,6 +187,12 @@ void create_popup(struct wlr_xdg_popup *xdg, struct wlr_scene_tree *parent,
 void ipc_init(struct server *server, const char *wayland_socket);
 void ipc_finish(struct server *server);
 void ipc_changed(struct server *server);
+int decoration_border(const struct config *cfg);
+int titlebar_height(const struct view *view);
+void titlebar_update(struct view *view, const struct wlr_box *bounds);
+void titlebar_invalidate(struct view *view);
+bool setup_decorations(struct server *server);
+void refresh_decoration_modes(struct server *server);
 void setup_shell(struct server *server);
 void setup_input(struct server *server);
 bool reload_input(struct server *server, const struct config *next);

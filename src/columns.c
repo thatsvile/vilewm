@@ -226,9 +226,9 @@ void update_tile_drop(struct view *view, bool commit) {
 	}
 	struct wlr_box area;
 	wlr_output_layout_get_box(server->layout, view->output->wlr, &area);
-	int border = server->config.border;
+	int border = decoration_border(&server->config);
 	struct wlr_box marker = join ?
-		(struct wlr_box){left, top + (after ? height + border : -border) - 2, width, 5} :
+		(struct wlr_box){left, top + (after ? height + border : -border - titlebar_height(target)) - 2, width, 5} :
 		(struct wlr_box){left + (after ? width + border : -border) - 2,
 			area.y + server->config.outer_gap, 5, (int)fmax(1, area.height - 2 * server->config.outer_gap)};
 	struct wlr_box visible;

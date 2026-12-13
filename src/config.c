@@ -13,7 +13,9 @@ void config_defaults(struct config *cfg) {
 	*cfg = (struct config){.passes = 3, .offset = 2, .inner_gap = 18, .outer_gap = 18, .border = 1, .corner_radius = 12,
 		.cursor_size = 24, .repeat_rate = 30, .repeat_delay = 300, .hover_offscreen_limit = 50,
 		.opacity = .91, .tile_width = .58, .shadows = true,
-		.active = {.36, .59, .78}, .inactive = {.13, .19, .27}, .terminal = "foot"};
+		.active = {.36, .59, .78}, .inactive = {.13, .19, .27}, .terminal = "foot",
+		.title_height = 24, .title_padding = 8, .title_font_size = 14, .title_font = "Monospace",
+		.title_focused_text = {.048, .063, .096}, .title_unfocused_text = {.9, .9, .9}};
 }
 
 static char *trim(char *s) {
@@ -106,6 +108,16 @@ static bool layer_setting(struct layer_rule *rule, const char *key, const char *
 	return false;
 }
 
+static bool color_setting(float rgb[3], const char *value) {
+	if (strlen(value) != 7 || *value != '#') return false;
+	for (size_t i = 1; i < 7; i++) {
+		if (!isxdigit((unsigned char)value[i])) return false;
+	}
+	unsigned long color = strtoul(value + 1, NULL, 16);
+	for (int i = 0; i < 3; i++) rgb[i] = ((color >> (16 - 8*i)) & 255) / 255.f;
+	return true;
+}
+
 static bool setting(struct config *cfg, struct monitor_config *m, const char *section, char *key, char *value) {
 	double x;
 	int end = 0;
@@ -128,6 +140,9 @@ static bool setting(struct config *cfg, struct monitor_config *m, const char *se
 	NUM("appearance", "opacity", opacity, 0, 1, false)
 	NUM("appearance", "border", border, 0, 16, true)
 	NUM("appearance", "corner-radius", corner_radius, 0, 128, true)
+	NUM("decorations", "height", title_height, 8, 128, true)
+	NUM("decorations", "padding", title_padding, 0, 128, true)
+	NUM("decorations", "font-size", title_font_size, 6, 96, true)
 	NUM("input", "cursor-size", cursor_size, 8, 128, true)
 	NUM("input", "repeat-rate", repeat_rate, 0, 100, true)
 	NUM("input", "repeat-delay", repeat_delay, 0, 3000, true)
@@ -137,17 +152,21 @@ static bool setting(struct config *cfg, struct monitor_config *m, const char *se
 	FLAG("input", "touchpad", touchpad)
 	FLAG("input", "focus-follows-mouse", focus_follows_mouse)
 	FLAG("input", "numlock", numlock)
-	if (MATCH("appearance", "active") || MATCH("appearance", "inactive") ||
-			MATCH("appearance", "background")) {
-		char *tail;
-		if (strlen(value) != 7 || *value != '#') return false;
-		unsigned long color = strtoul(value + 1, &tail, 16);
-		if (*tail || color > 0xffffff) return false;
-		float *rgb = cfg->background;
-		if (!strcmp(key, "active")) rgb = cfg->active;
-		else if (!strcmp(key, "inactive")) rgb = cfg->inactive;
-		else cfg->has_background = true;
-		for (int i = 0; i < 3; i++) rgb[i] = ((color >> (16 - 8*i)) & 255) / 255.f;
+	if (MATCH("appearance", "active")) return color_setting(cfg->active, value);
+	if (MATCH("appearance", "inactive")) return color_setting(cfg->inactive, value);
+	if (MATCH("appearance", "background")) {
+		cfg->has_background = color_setting(cfg->background, value);
+		return cfg->has_background;
+	}
+	if (MATCH("decorations", "focused-text")) return color_setting(cfg->title_focused_text, value);
+	if (MATCH("decorations", "unfocused-text")) return color_setting(cfg->title_unfocused_text, value);
+	if (MATCH("decorations", "font"))
+		return copy_setting(cfg->title_font, sizeof(cfg->title_font), value);
+	if (MATCH("decorations", "mode")) {
+		if (!strcmp(value, "application")) cfg->decorations = DECORATION_APPLICATION;
+		else if (!strcmp(value, "vilewm")) cfg->decorations = DECORATION_VILEWM;
+		else if (!strcmp(value, "none")) cfg->decorations = DECORATION_NONE;
+		else return false;
 		return true;
 	}
 	if (MATCH("input", "keyboard") && strlen(value) < sizeof(cfg->keyboard)) {
@@ -311,7 +330,7 @@ static bool load_file(struct config *cfg, const char *path, bool required,
 				layer = rule;
 				cfg->layer_rule_count++;
 			} else if (strcmp(section, "blur") && strcmp(section, "layout") &&
-					strcmp(section, "appearance") && strcmp(section, "input") &&
+					strcmp(section, "appearance") && strcmp(section, "decorations") && strcmp(section, "input") &&
 					strcmp(section, "session") && strcmp(section, "bindings")) goto invalid;
 			continue;
 		}

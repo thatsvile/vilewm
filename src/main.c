@@ -382,6 +382,7 @@ static int reload_config(void *data) {
 	}
 
 	server->config = next;
+	refresh_decoration_modes(server);
 	struct view *view;
 	wl_list_for_each(view, &server->views, link) refresh_view_config(view);
 	struct layer_surface *layer;
@@ -457,6 +458,7 @@ int main(int argc, char **argv) {
 	wl_list_init(&server.views);
 	wl_list_init(&server.keyboards);
 	wl_list_init(&server.layer_surfaces);
+	wl_list_init(&server.decorations);
 	server.display = wl_display_create();
 	if (!server.display) {
 		config_files_finish(&reload.files);
@@ -507,6 +509,7 @@ int main(int argc, char **argv) {
 	LISTEN(&server.layout->events.change, server.layout_change, layout_change);
 	setup_shell(&server);
 	setup_input(&server);
+	if (!setup_decorations(&server)) goto cleanup;
 
 	const char *socket = wl_display_add_socket_auto(server.display);
 	if (!socket || !wlr_backend_start(server.backend)) {
@@ -542,6 +545,7 @@ cleanup:
 		wl_event_source_remove(sigterm);
 	}
 	wl_display_destroy_clients(server.display);
+	if (server.new_decoration.notify) wl_list_remove(&server.new_decoration.link);
 	if (server.new_layer.notify) wl_list_remove(&server.new_layer.link);
 	if (server.new_output.notify) {
 		wl_list_remove(&server.new_output.link);

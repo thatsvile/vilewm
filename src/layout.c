@@ -4,6 +4,7 @@
 
 #include <math.h>
 #include <stdlib.h>
+#include <wlr/render/wlr_texture.h>
 #include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_output_layout.h>
 #include <wlr/types/wlr_seat.h>
@@ -20,7 +21,7 @@ static struct wlr_box output_box(struct output *output) {
 }
 
 static int horizontal_inset(const struct wlr_box *box, const struct config *cfg) {
-	return fmin(cfg->strut + cfg->outer_gap + cfg->border, (box->width - 1) / 2);
+	return fmin(cfg->strut + cfg->outer_gap + decoration_border(cfg), (box->width - 1) / 2);
 }
 
 int column_available_width(struct view *view) {
@@ -51,6 +52,11 @@ static void border_color(struct view *view) {
 	outline_color(&view->server->config, view == view->server->focused, color);
 	color[3] = 1;
 	wlr_scene_rect_set_color(view->border, color);
+	titlebar_invalidate(view);
+	if (view_on_workspace(view, view->output) && view->tree->node.enabled) {
+		struct wlr_box bounds = output_work_area(view->output);
+		titlebar_update(view, &bounds);
+	}
 }
 
 /* Scene order is shared by both renderers and pointer hit testing. */
@@ -137,6 +143,8 @@ static void update_window_metadata(struct view *view) {
 	if (view->mapped && view->output) {
 		resolve_window_rule(view);
 		refresh_view_opacity(view);
+		titlebar_invalidate(view);
+		place(view);
 		effects_damage_view(view);
 	}
 }
@@ -164,16 +172,25 @@ static void place(struct view *view) {
 	wlr_scene_node_set_position(&view->tree->node, x, y);
 	struct wlr_box geo = view->xdg->base->geometry;
 	int w = geo.width, h = geo.height;
-	int border = view->server->config.border;
+	int border = decoration_border(&view->server->config);
 	struct wlr_box frame = {x - border, y - border, w + 2 * border, h + 2 * border}, visible;
-	bool intersects = wlr_box_intersection(&visible, &frame, &bounds);
+	struct wlr_box extent = frame;
+	int title = titlebar_height(view);
+	extent.y -= title;
+	extent.height += title;
+	bool intersects = wlr_box_intersection(&visible, &extent, &bounds);
 	wlr_scene_node_set_enabled(&view->tree->node, intersects);
 	if (!intersects) {
 		return;
 	}
-	wlr_scene_node_set_position(&view->border->node, visible.x - x, visible.y - y);
-	wlr_scene_rect_set_size(view->border, visible.width, visible.height);
-	wlr_scene_node_set_enabled(&view->border->node, !view->fullscreened && border > 0);
+	bool show_border = !view->fullscreened && border > 0 &&
+		wlr_box_intersection(&visible, &frame, &bounds);
+	if (show_border) {
+		wlr_scene_node_set_position(&view->border->node, visible.x - x, visible.y - y);
+		wlr_scene_rect_set_size(view->border, visible.width, visible.height);
+	}
+	wlr_scene_node_set_enabled(&view->border->node, show_border);
+	titlebar_update(view, &bounds);
 
 	/* Scene clipping is expressed in root surface coordinates. */
 	struct wlr_box clip = {bounds.x - x + geo.x, bounds.y - y + geo.y,
@@ -248,8 +265,9 @@ void layout_output(struct output *output) {
 	box = output_work_area(output);
 	const struct config *cfg = &server->config;
 	int inset = horizontal_inset(&box, cfg);
-	int vertical = fmin(cfg->outer_gap + cfg->border, (box.height - 1) / 2);
-	int separation = cfg->inner_gap + 2 * cfg->border;
+	int border = decoration_border(cfg);
+	int vertical = fmin(cfg->outer_gap + border, (box.height - 1) / 2);
+	int separation = cfg->inner_gap + 2 * border;
 	int available = box.width - 2 * inset;
 	int tile = fmax(1, (available - separation) * cfg->tile_width);
 	int floating_count = 0, strip_width = 0;
@@ -281,16 +299,17 @@ void layout_output(struct output *output) {
 				box.y + (box.height - height) / 2 + offset, width, height};
 		}
 		struct wlr_box target;
+		int title = titlebar_height(view);
 		if (view->fullscreened) {
 			target = full;
 		} else if (view->maximized) {
-			target = (struct wlr_box){box.x + inset, box.y + vertical,
-				available, box.height - 2 * vertical};
+			target = (struct wlr_box){box.x + inset, box.y + vertical + title,
+				available, fmax(1, box.height - 2 * vertical - title)};
 		} else if (view->is_floating) {
 			target = view->floating;
 			if (server->grabbed != view || server->grab_edges) {
 				target.x = clamp(target.x, box.x - target.width + 40, box.x + box.width - 40);
-				target.y = clamp(target.y, box.y, box.y + (int)fmax(0, box.height - 40));
+				target.y = clamp(target.y, box.y + title, box.y + (int)fmax(title, box.height - 40));
 			}
 		} else {
 			if (!column || !same_column(column, view)) {
@@ -304,7 +323,7 @@ void layout_output(struct output *output) {
 					column_width = fmax(column_width, candidate->xdg->current.min_width);
 					occupied_width = fmax(occupied_width, candidate->geometry.width);
 					remaining_rows++;
-					minimum_height += fmax(1, candidate->xdg->current.min_height);
+					minimum_height += (int)fmax(1, candidate->xdg->current.min_height) + titlebar_height(candidate);
 					remaining_weight += candidate->stack_height > 0 ? candidate->stack_height : 100;
 				}
 				occupied_width = fmax(occupied_width, column_width);
@@ -316,11 +335,11 @@ void layout_output(struct output *output) {
 				row_y = box.y + vertical;
 			}
 			int weight = view->stack_height > 0 ? view->stack_height : 100;
-			int minimum = fmax(1, view->xdg->current.min_height);
+			int minimum = (int)fmax(1, view->xdg->current.min_height) + title;
 			minimum_height -= minimum;
 			int height = clamp((int)((double)remaining_height * weight / remaining_weight),
 				minimum, remaining_height - minimum_height);
-			target = (struct wlr_box){column_x, row_y, column_width, height};
+			target = (struct wlr_box){column_x, row_y + title, column_width, height - title};
 			row_y += height + separation;
 			remaining_height -= height;
 			remaining_weight -= weight;
@@ -528,7 +547,7 @@ bool animate(struct output *output, double now) {
 		double focus = focus_target;
 		if (output->server->effects && !output->gpu.failed &&
 				output->server->repaint_mode != SCENE_REFERENCE && view->tree->node.enabled &&
-				!view->fullscreened) {
+				!view->fullscreened && !titlebar_height(view)) {
 			focus = focus_target + (view->focus_highlight - focus_target) * exp(-34 * dt);
 			if (fabs(focus - focus_target) < .012) {
 				focus = focus_target;
@@ -699,6 +718,7 @@ static void destroy(struct wl_listener *listener, void *data) {
 	wl_list_remove(&view->fullscreen.link);
 	wl_list_remove(&view->link);
 	wlr_scene_node_destroy(&view->tree->node);
+	if (view->title_texture) wlr_texture_destroy(view->title_texture);
 	free(view);
 }
 
@@ -776,8 +796,11 @@ static void new_toplevel(struct wl_listener *listener, void *data) {
 	view->tree->node.data = view;
 	view->is_floating = server->spawn_floating;
 	stack_view(view);
-	const float color[4] = {.13f, .19f, .27f, 1};
+	float color[4];
+	outline_color(&server->config, 0, color);
+	color[3] = 1;
 	view->border = wlr_scene_rect_create(view->tree, 1, 1, color);
+	view->titlebar = wlr_scene_buffer_create(view->tree, NULL);
 	view->content = wlr_scene_xdg_surface_create(view->tree, xdg->base);
 	xdg->base->data = view->content;
 	wlr_scene_node_set_enabled(&view->tree->node, false);
