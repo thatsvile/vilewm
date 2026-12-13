@@ -51,6 +51,48 @@ int titlebar_height(const struct view *view) {
 		cfg->title_height : 0;
 }
 
+static int title_button_width(int width, int height) {
+	return fmin(height, width / 2);
+}
+
+static void draw_title_buttons(cairo_t *cr, int width, int height, bool maximized) {
+	int button = title_button_width(width, height);
+	double radius = fmin(5, (button - 2) / 2.0);
+	if (radius <= 0) return;
+	double cx = width - button / 2.0, cy = height / 2.0;
+	cairo_set_line_width(cr, 1.25);
+	cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+	cairo_move_to(cr, cx - radius, cy - radius);
+	cairo_line_to(cr, cx + radius, cy + radius);
+	cairo_move_to(cr, cx + radius, cy - radius);
+	cairo_line_to(cr, cx - radius, cy + radius);
+	cairo_stroke(cr);
+
+	cx -= button;
+	double offset = maximized ? radius * .4 : 0;
+	if (maximized) {
+		cairo_move_to(cr, cx - radius + offset, cy - radius - offset);
+		cairo_line_to(cr, cx + radius + offset, cy - radius - offset);
+		cairo_line_to(cr, cx + radius + offset, cy + radius - offset);
+	}
+	cairo_rectangle(cr, cx - radius, cy - radius, 2 * radius, 2 * radius);
+	cairo_stroke(cr);
+}
+
+enum title_button titlebar_button_at(const struct view *view, double x, double y) {
+	const struct wlr_scene_buffer *bar = view->titlebar;
+	if (!bar || !bar->node.enabled) return TITLE_BUTTON_NONE;
+	int bar_x = view->tree->node.x + bar->node.x;
+	int bar_y = view->tree->node.y + bar->node.y;
+	if (x < bar_x || x >= bar_x + bar->dst_width || y < bar_y || y >= bar_y + bar->dst_height)
+		return TITLE_BUTTON_NONE;
+	int right = view->tree->node.x - decoration_border(&view->server->config) + view->title_width;
+	int button = title_button_width(view->title_width, view->title_height);
+	if (x >= right - button) return TITLE_BUTTON_CLOSE;
+	if (x >= right - 2 * button) return TITLE_BUTTON_MAXIMIZE;
+	return TITLE_BUTTON_NONE;
+}
+
 static struct title_buffer *render_title(struct view *view, int width, int height,
 		int pixel_width, int pixel_height) {
 	const struct config *cfg = &view->server->config;
@@ -65,8 +107,11 @@ static struct title_buffer *render_title(struct view *view, int width, int heigh
 	cairo_set_source_rgb(cr, background[0], background[1], background[2]);
 	cairo_paint(cr);
 
+	cairo_set_source_rgb(cr, text[0], text[1], text[2]);
+	draw_title_buttons(cr, width, height, view->maximized);
 	int padding = cfg->title_padding + decoration_border(cfg);
-	if (width > 2 * padding) {
+	int text_width = width - 2 * padding - 2 * title_button_width(width, height);
+	if (text_width > 0) {
 		const char *title = view->xdg->title;
 		if (!title || !*title) title = view->xdg->app_id;
 		if (title && *title) {
@@ -77,13 +122,12 @@ static struct title_buffer *render_title(struct view *view, int width, int heigh
 			pango_layout_set_font_description(layout, font);
 			pango_layout_set_single_paragraph_mode(layout, TRUE);
 			pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
-			pango_layout_set_width(layout, (width - 2 * padding) * PANGO_SCALE);
+			pango_layout_set_width(layout, text_width * PANGO_SCALE);
 			pango_layout_set_height(layout, -1);
 			pango_layout_set_text(layout, valid_title, -1);
 			PangoRectangle logical;
 			pango_layout_get_pixel_extents(layout, NULL, &logical);
 			cairo_move_to(cr, padding, (height - logical.height) / 2.0 - logical.y);
-			cairo_set_source_rgb(cr, text[0], text[1], text[2]);
 			pango_cairo_show_layout(cr, layout);
 			pango_font_description_free(font);
 			g_object_unref(layout);

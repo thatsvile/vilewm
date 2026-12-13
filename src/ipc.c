@@ -59,12 +59,13 @@ static struct json_object *snapshot(struct server *server) {
 	struct json_object *state = json_object_new_object();
 	struct json_object *outputs = json_object_new_array();
 	struct json_object *windows = json_object_new_array();
-	struct output *active = active_output(server), *output;
+	struct output *active = active_output(server), *pointer = pointer_output(server), *output;
 	json_object_object_add(state, "version", json_object_new_int(1));
 	json_object_object_add(state, "dismiss_serial", json_object_new_uint64(server->dismiss_serial));
 	json_object_object_add(state, "outputs", outputs);
 	json_object_object_add(state, "windows", windows);
 	json_object_object_add(state, "focused_output", active ? json_object_new_string(active->wlr->name) : NULL);
+	json_object_object_add(state, "pointer_output", pointer ? json_object_new_string(pointer->wlr->name) : NULL);
 	json_object_object_add(state, "focused_window", server->focused ? json_object_new_uint64(server->focused->id) : NULL);
 	json_object_object_add(state, "keyboard_layer", server->layer_focus ?
 		json_object_new_string(server->layer_focus->wlr->namespace) : NULL);

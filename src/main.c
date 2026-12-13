@@ -1,4 +1,6 @@
 #include "vile.h"
+#include <wlr/types/wlr_data_control_v1.h>
+#include <wlr/types/wlr_screencopy_v1.h>
 
 #include <signal.h>
 #include <stdio.h>
@@ -486,6 +488,9 @@ int main(int argc, char **argv) {
 	wlr_subcompositor_create(server.display);
 	wlr_data_device_manager_create(server.display);
 	wlr_primary_selection_v1_device_manager_create(server.display);
+	/* VileShot uses these wlroots protocols for capture and clipboard ownership. */
+	if (!wlr_screencopy_manager_v1_create(server.display) ||
+			!wlr_data_control_manager_v1_create(server.display)) goto cleanup;
 	wlr_viewporter_create(server.display);
 	server.layout = wlr_output_layout_create(server.display);
 	/* An opaque scene node can still contribute pixels through glass above it. */

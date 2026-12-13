@@ -61,7 +61,7 @@ static void border_color(struct view *view) {
 
 /* Scene order is shared by both renderers and pointer hit testing. */
 static int stack_priority(const struct view *view) {
-	return view->fullscreened ? 2 : view->is_floating ? 1 : 0;
+	return view->fullscreened ? 3 : view->maximized ? 2 : view->is_floating ? 1 : 0;
 }
 
 static void stack_view(struct view *view) {
@@ -742,19 +742,24 @@ static void request_resize(struct wl_listener *listener, void *data) {
 	}
 }
 
-static void request_maximize(struct wl_listener *listener, void *data) {
-	(void)data;
-	struct view *view = wl_container_of(listener, view, maximize);
-	if (!view->xdg->base->initialized) {
-		return;
-	}
+void set_maximized(struct view *view, bool maximized) {
+	if (!view->xdg->base->initialized) return;
 	effects_damage_view(view);
-	view->maximized = view->xdg->requested.maximized;
-	wlr_xdg_toplevel_set_maximized(view->xdg, view->maximized);
+	view->maximized = maximized;
+	stack_view(view);
+	titlebar_invalidate(view);
+	wlr_xdg_toplevel_set_maximized(view->xdg, maximized);
 	if (view->output && view->mapped) {
 		view->positioned = false;
 		layout_output(view->output);
+		if (view == view->server->focused) reveal_view(view);
 	}
+}
+
+static void request_maximize(struct wl_listener *listener, void *data) {
+	(void)data;
+	struct view *view = wl_container_of(listener, view, maximize);
+	set_maximized(view, view->xdg->requested.maximized);
 }
 
 void set_fullscreen(struct view *view, bool fullscreen) {

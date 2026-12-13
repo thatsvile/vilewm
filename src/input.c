@@ -183,18 +183,18 @@ void update_pointer(struct server *server, uint32_t time) {
 static void motion(struct wl_listener *listener, void *data) {
 	struct server *server = wl_container_of(listener, server, motion);
 	struct wlr_pointer_motion_event *event = data;
-	struct output *active = active_output(server);
+	struct output *previous = pointer_output(server);
 	wlr_cursor_move(server->cursor, &event->pointer->base, event->delta_x, event->delta_y);
-	if (active != active_output(server)) ipc_changed(server);
+	if (previous != pointer_output(server)) ipc_changed(server);
 	position_pointer(server, event->time_msec, true);
 }
 
 static void absolute(struct wl_listener *listener, void *data) {
 	struct server *server = wl_container_of(listener, server, absolute);
 	struct wlr_pointer_motion_absolute_event *event = data;
-	struct output *active = active_output(server);
+	struct output *previous = pointer_output(server);
 	wlr_cursor_warp_absolute(server->cursor, &event->pointer->base, event->x, event->y);
-	if (active != active_output(server)) ipc_changed(server);
+	if (previous != pointer_output(server)) ipc_changed(server);
 	position_pointer(server, event->time_msec, true);
 }
 
@@ -254,7 +254,17 @@ static void button(struct wl_listener *listener, void *data) {
 		focus_layer_on_click(server, layer);
 		if (view) {
 			uint32_t modifiers = mods(server);
+			enum title_button title_button = surface ? TITLE_BUTTON_NONE :
+				titlebar_button_at(view, server->cursor->x, server->cursor->y);
 			focus_view(server, view);
+			if (event->button == BTN_LEFT && !(modifiers & WLR_MODIFIER_LOGO) &&
+					title_button != TITLE_BUTTON_NONE) {
+				server->grab_button = event->button;
+				if (title_button == TITLE_BUTTON_CLOSE) wlr_xdg_toplevel_send_close(view->xdg);
+				else set_maximized(view, !view->maximized);
+				update_pointer(server, event->time_msec);
+				return;
+			}
 			if (event->button == BTN_LEFT && !(modifiers & WLR_MODIFIER_LOGO) &&
 					!server->seat->pointer_state.button_count &&
 					click_in_scroll_margin(view, server->cursor->x)) {
