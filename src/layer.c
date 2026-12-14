@@ -32,8 +32,18 @@ void sync_keyboard_focus(struct server *server) {
 		ipc_changed(server);
 	}
 	struct wlr_surface *surface = focus ? focus->wlr->surface :
-		server->focused ? server->focused->xdg->base->surface : NULL;
-	if (surface == server->seat->keyboard_state.focused_surface) return;
+		server->focused ? view_surface(server->focused) : NULL;
+	struct wlr_surface *previous = server->seat->keyboard_state.focused_surface;
+	if (surface == previous) return;
+	struct wlr_xwayland_surface *old_x11 = previous ?
+		wlr_xwayland_surface_try_from_wlr_surface(previous) : NULL;
+	struct wlr_xwayland_surface *new_x11 = surface ?
+		wlr_xwayland_surface_try_from_wlr_surface(surface) : NULL;
+	if (old_x11) wlr_xwayland_surface_activate(old_x11, false);
+	if (new_x11) {
+		wlr_xwayland_surface_activate(new_x11, true);
+		wlr_xwayland_surface_restack(new_x11, NULL, XCB_STACK_MODE_ABOVE);
+	}
 	if (!surface) {
 		wlr_seat_keyboard_notify_clear_focus(server->seat);
 		return;

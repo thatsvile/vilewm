@@ -112,8 +112,8 @@ static struct title_buffer *render_title(struct view *view, int width, int heigh
 	int padding = cfg->title_padding + decoration_border(cfg);
 	int text_width = width - 2 * padding - 2 * title_button_width(width, height);
 	if (text_width > 0) {
-		const char *title = view->xdg->title;
-		if (!title || !*title) title = view->xdg->app_id;
+		const char *title = view_title(view);
+		if (!title || !*title) title = view_app_id(view);
 		if (title && *title) {
 			char *valid_title = g_utf8_make_valid(title, -1);
 			PangoLayout *layout = pango_cairo_create_layout(cr);

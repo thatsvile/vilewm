@@ -442,7 +442,7 @@ static void surface_buffer(struct wlr_scene_buffer *buffer, int x, int y, void *
 	struct wlr_scene_surface *scene = wlr_scene_surface_try_from_buffer(buffer);
 	struct view *view = layer->view;
 	bool body = scene && view &&
-		wlr_surface_get_root_surface(scene->surface) == view->xdg->base->surface;
+		wlr_surface_get_root_surface(scene->surface) == view_surface(view);
 	struct wlr_texture *texture = scene ? wlr_surface_get_texture(scene->surface) :
 		view && buffer == view->titlebar ? view->title_texture : NULL;
 	if (!texture || !wlr_texture_is_gles2(texture)) {
@@ -641,6 +641,9 @@ static void paint_scene(struct output *output, const pixman_region32_t *work) {
 			paint_view(output, view, work);
 		}
 	}
+
+	struct layer popups = {.output = output, .work = work};
+	wlr_scene_node_for_each_buffer(&output->server->x11_popups->node, surface_buffer, &popups);
 
 	struct wlr_scene_rect *indicator = output->server->drop_indicator;
 	if (indicator && indicator->node.enabled) {

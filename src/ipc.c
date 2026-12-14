@@ -97,10 +97,10 @@ static struct json_object *snapshot(struct server *server) {
 		struct json_object *item = json_object_new_object();
 		json_object_object_add(item, "id", json_object_new_uint64(view->id));
 		json_object_object_add(item, "workspace", view->workspace ? json_object_new_uint64(view->workspace->id) : NULL);
-		json_object_object_add(item, "app_id", view->xdg->app_id ? json_object_new_string(view->xdg->app_id) : NULL);
-		json_object_object_add(item, "title", view->xdg->title ? json_object_new_string(view->xdg->title) : NULL);
-		pid_t pid = 0;
-		wl_client_get_credentials(wl_resource_get_client(view->xdg->base->surface->resource),
+		json_object_object_add(item, "app_id", view_app_id(view) ? json_object_new_string(view_app_id(view)) : NULL);
+		json_object_object_add(item, "title", view_title(view) ? json_object_new_string(view_title(view)) : NULL);
+		pid_t pid = view->x11 ? view->x11->pid : 0;
+		if (!view->x11) wl_client_get_credentials(wl_resource_get_client(view_surface(view)->resource),
 			&pid, NULL, NULL);
 		json_object_object_add(item, "pid", pid > 0 ? json_object_new_int(pid) : NULL);
 		json_object_array_add(windows, item);

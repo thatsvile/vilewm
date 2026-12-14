@@ -9,6 +9,7 @@
 #include <wlr/types/wlr_scene.h>
 #include <wlr/types/wlr_layer_shell_v1.h>
 #include <wlr/types/wlr_xdg_shell.h>
+#include <wlr/xwayland/xwayland.h>
 
 #define SHADOW 18
 #define LISTEN(signal, listener, handler) do { \
@@ -70,6 +71,8 @@ struct view {
 	struct output *output;
 	struct workspace *workspace;
 	struct wlr_xdg_toplevel *xdg;
+	struct wlr_xwayland_surface *x11;
+	struct wl_listener associate, dissociate, request_configure, request_activate, set_geometry;
 	struct wlr_scene_tree *tree, *content;
 	struct wlr_scene_buffer *titlebar;
 	struct wlr_texture *title_texture;
@@ -104,7 +107,9 @@ struct server {
 	struct wlr_renderer *renderer;
 	struct wlr_allocator *allocator;
 	struct wlr_scene *scene;
-	struct wlr_scene_tree *backgrounds, *windows, *layers[4];
+	struct wlr_scene_tree *backgrounds, *windows, *x11_popups, *layers[4];
+	struct wlr_xwayland *xwayland;
+	struct wl_listener new_x11_surface;
 	struct wl_list layer_surfaces, decorations;
 	struct wl_listener new_decoration;
 	struct wl_listener new_layer;
@@ -197,6 +202,15 @@ void titlebar_invalidate(struct view *view);
 bool setup_decorations(struct server *server);
 void refresh_decoration_modes(struct server *server);
 void setup_shell(struct server *server);
+void setup_xwayland(struct server *server, struct wlr_compositor *compositor);
+struct wlr_surface *view_surface(const struct view *view);
+const char *view_app_id(const struct view *view);
+const char *view_title(const struct view *view);
+struct view_size_hints {
+	int min_width, min_height, max_width, max_height;
+};
+struct view_size_hints view_size_hints(const struct view *view);
+void view_close(struct view *view);
 void setup_input(struct server *server);
 bool reload_input(struct server *server, const struct config *next);
 void refresh_view_config(struct view *view);

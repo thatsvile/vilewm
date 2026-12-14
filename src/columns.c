@@ -119,14 +119,14 @@ bool column_is_centered(struct view *view) {
 void resize_view(struct view *view, int width, int height) {
 	if (!view || !view->output || view->fullscreened || view->maximized) return;
 	if (view->is_floating) {
-		const struct wlr_xdg_toplevel_state *state = &view->xdg->current;
+		struct view_size_hints hints = view_size_hints(view);
 		if (width) {
-			width = fmax(state->min_width ? state->min_width : 80, width);
-			view->floating.width = state->max_width ? fmin(state->max_width, width) : width;
+			width = fmax(hints.min_width ? hints.min_width : 80, width);
+			view->floating.width = hints.max_width ? fmin(hints.max_width, width) : width;
 		}
 		if (height) {
-			height = fmax(state->min_height ? state->min_height : 60, height);
-			view->floating.height = state->max_height ? fmin(state->max_height, height) : height;
+			height = fmax(hints.min_height ? hints.min_height : 60, height);
+			view->floating.height = hints.max_height ? fmin(hints.max_height, height) : height;
 		}
 	} else {
 		struct view *first = column_end(view, -1), *last = column_end(view, 1);
@@ -140,8 +140,8 @@ void resize_view(struct view *view, int width, int height) {
 		if (height && first != last) {
 			struct view *adjacent = neighbor(view, view == last ? -1 : 1);
 			int pair = view->target.height + adjacent->target.height;
-			int min_height = fmax(50, view->xdg->current.min_height);
-			int other_min = fmax(50, adjacent->xdg->current.min_height);
+			int min_height = fmax(50, view_size_hints(view).min_height);
+			int other_min = fmax(50, view_size_hints(adjacent).min_height);
 			if (pair >= min_height + other_min) {
 				for (struct view *row = first;; row = neighbor(row, 1)) {
 					row->stack_height = row->target.height;

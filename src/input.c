@@ -72,7 +72,7 @@ void start_grab(struct view *view, uint32_t edges, uint32_t button) {
 	}
 	server->grab_edges = edges;
 	server->grab_button = button;
-	if (edges) {
+	if (edges && view->xdg) {
 		wlr_xdg_toplevel_set_resizing(view->xdg, true);
 	}
 }
@@ -110,18 +110,18 @@ static void drag(struct server *server) {
 		box.x += dx;
 		box.y += dy;
 	} else {
-		struct wlr_xdg_toplevel_state *state = &view->xdg->current;
-		int min_width = state->min_width ? state->min_width : 80;
-		int min_height = state->min_height ? state->min_height : 60;
+		struct view_size_hints hints = view_size_hints(view);
+		int min_width = hints.min_width ? hints.min_width : 80;
+		int min_height = hints.min_height ? hints.min_height : 60;
 		int width = box.width + ((edges & WLR_EDGE_LEFT) ? -dx : (edges & WLR_EDGE_RIGHT) ? dx : 0);
 		int height = box.height + ((edges & WLR_EDGE_TOP) ? -dy : (edges & WLR_EDGE_BOTTOM) ? dy : 0);
 		width = fmax(min_width, width);
 		height = fmax(min_height, height);
-		if (state->max_width > 0) {
-			width = fmin(width, state->max_width);
+		if (hints.max_width > 0) {
+			width = fmin(width, hints.max_width);
 		}
-		if (state->max_height > 0) {
-			height = fmin(height, state->max_height);
+		if (hints.max_height > 0) {
+			height = fmin(height, hints.max_height);
 		}
 		if (edges & WLR_EDGE_LEFT) {
 			box.x += box.width - width;
@@ -230,7 +230,7 @@ static void button(struct wl_listener *listener, void *data) {
 		server->grab_button = 0;
 		server->grabbed = NULL;
 		if (server->grab_edges) {
-			wlr_xdg_toplevel_set_resizing(view->xdg, false);
+			if (view->xdg) wlr_xdg_toplevel_set_resizing(view->xdg, false);
 		} else if (!view->is_floating) {
 			if (server->tile_drag_moved) update_tile_drop(view, true);
 			clear_tile_drop(server);
@@ -260,7 +260,7 @@ static void button(struct wl_listener *listener, void *data) {
 			if (event->button == BTN_LEFT && !(modifiers & WLR_MODIFIER_LOGO) &&
 					title_button != TITLE_BUTTON_NONE) {
 				server->grab_button = event->button;
-				if (title_button == TITLE_BUTTON_CLOSE) wlr_xdg_toplevel_send_close(view->xdg);
+				if (title_button == TITLE_BUTTON_CLOSE) view_close(view);
 				else set_maximized(view, !view->maximized);
 				update_pointer(server, event->time_msec);
 				return;
@@ -405,7 +405,7 @@ static bool binding(struct server *server, xkb_keysym_t sym, uint32_t modifiers)
 	else if (!strcmp(action, "fullscreen") && server->focused)
 		set_fullscreen(server->focused, !server->focused->fullscreened);
 	else if (!strcmp(action, "close") && server->focused)
-		wlr_xdg_toplevel_send_close(server->focused->xdg);
+		view_close(server->focused);
 	return true;
 }
 

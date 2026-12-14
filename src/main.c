@@ -1,12 +1,15 @@
 #include "vile.h"
+#include <errno.h>
 #include <wlr/types/wlr_data_control_v1.h>
 #include <wlr/types/wlr_screencopy_v1.h>
 
 #include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/wait.h>
 #include <wlr/backend.h>
 #include <wlr/render/allocator.h>
 #include <wlr/render/gles2.h>
@@ -34,8 +37,13 @@ void spawn(const char *command) {
 	if (child < 0) {
 		perror("fork");
 	} else if (child == 0) {
-		struct sigaction action = {.sa_handler = SIG_DFL};
-		sigaction(SIGCHLD, &action, NULL);
+		/* Detach launchers without ignoring SIGCHLD in Xwayland's children. */
+		pid_t detached = fork();
+		if (detached < 0) {
+			perror("fork");
+			_exit(127);
+		}
+		if (detached > 0) _exit(0);
 		sigset_t signals;
 		sigemptyset(&signals);
 		sigaddset(&signals, SIGINT);
@@ -44,7 +52,54 @@ void spawn(const char *command) {
 		setsid();
 		execl("/bin/sh", "sh", "-c", command, (char *)NULL);
 		_exit(127);
+	} else {
+		while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
 	}
+}
+
+extern char **environ;
+
+static pid_t start_session_command(const char *command) {
+	posix_spawnattr_t attr;
+	int error = posix_spawnattr_init(&attr);
+	if (error) goto failed;
+
+	sigset_t mask;
+	sigprocmask(SIG_SETMASK, NULL, &mask);
+	sigdelset(&mask, SIGINT);
+	sigdelset(&mask, SIGTERM);
+	pid_t pid = -1;
+	char *argv[] = {"sh", "-c", (char *)command, NULL};
+	error = posix_spawnattr_setsigmask(&attr, &mask);
+	if (!error) error = posix_spawnattr_setpgroup(&attr, 0);
+	if (!error) error = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK);
+	if (!error) error = posix_spawn(&pid, "/bin/sh", NULL, &attr, argv, environ);
+	posix_spawnattr_destroy(&attr);
+	if (!error) return pid;
+
+failed:
+	wlr_log(WLR_ERROR, "Cannot launch session startup command: %s", strerror(error));
+	return -1;
+}
+
+static void stop_session_command(pid_t pid) {
+	if (pid < 0) return;
+
+	/* The shell can exit before its services. Signal the whole group before
+	 * reaping the shell so its process group ID cannot be reused. */
+	if (kill(-pid, SIGTERM) < 0 && errno != ESRCH) {
+		wlr_log(WLR_ERROR, "Cannot stop session startup group: %s", strerror(errno));
+	}
+	const struct timespec interval = {.tv_nsec = 10000000};
+	double deadline = monotime() + .5;
+	do {
+		pid_t result = waitpid(pid, NULL, WNOHANG);
+		if (result == pid || (result < 0 && errno != EINTR)) return;
+		nanosleep(&interval, NULL);
+	} while (monotime() < deadline);
+
+	kill(-pid, SIGKILL);
+	while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
 }
 
 struct output *pointer_output(struct server *server) {
@@ -425,8 +480,6 @@ int main(int argc, char **argv) {
 	/* Keep cursor visibility synchronized with the composited frame by default. */
 	setenv("WLR_NO_HARDWARE_CURSORS", "1", 0);
 	wlr_log_init(debug ? WLR_DEBUG : WLR_INFO, NULL);
-	struct sigaction reap = {.sa_handler = SIG_IGN, .sa_flags = SA_NOCLDWAIT};
-	sigaction(SIGCHLD, &reap, NULL);
 
 	struct server server = {.trace_damage = debug, .terminal = getenv("VILEWM_TERMINAL")};
 	config_defaults(&server.config);
@@ -470,6 +523,7 @@ int main(int argc, char **argv) {
 	}
 	struct wl_event_loop *loop = wl_display_get_event_loop(server.display);
 	int status = EXIT_FAILURE;
+	pid_t startup_pid = -1;
 	struct wl_event_source *sigint = NULL, *sigterm = NULL;
 	server.backend = wlr_backend_autocreate(loop, NULL);
 	if (!server.backend) {
@@ -484,7 +538,8 @@ int main(int argc, char **argv) {
 	if (!server.allocator) {
 		goto cleanup;
 	}
-	wlr_compositor_create(server.display, 6, server.renderer);
+	struct wlr_compositor *compositor = wlr_compositor_create(server.display, 6, server.renderer);
+	if (!compositor) goto cleanup;
 	wlr_subcompositor_create(server.display);
 	wlr_data_device_manager_create(server.display);
 	wlr_primary_selection_v1_device_manager_create(server.display);
@@ -502,6 +557,7 @@ int main(int argc, char **argv) {
 	server.layers[0] = wlr_scene_tree_create(&server.scene->tree);
 	server.layers[1] = wlr_scene_tree_create(&server.scene->tree);
 	server.windows = wlr_scene_tree_create(&server.scene->tree);
+	server.x11_popups = wlr_scene_tree_create(&server.scene->tree);
 	const float drop_color[] = {.26f, .72f, .95f, .96f};
 	server.drop_indicator = wlr_scene_rect_create(&server.scene->tree, 1, 1, drop_color);
 	wlr_scene_node_set_enabled(&server.drop_indicator->node, false);
@@ -523,13 +579,14 @@ int main(int argc, char **argv) {
 	setenv("WAYLAND_DISPLAY", socket, 1);
 	setenv("XDG_SESSION_TYPE", "wayland", 1);
 	setenv("XDG_CURRENT_DESKTOP", "VileWM", 1);
+	setup_xwayland(&server, compositor);
 	ipc_init(&server, socket);
 	sigint = wl_event_loop_add_signal(loop, SIGINT, terminate, server.display);
 	sigterm = wl_event_loop_add_signal(loop, SIGTERM, terminate, server.display);
 	wlr_log(WLR_INFO, "Wayland socket %s, shader effects %s", socket,
 		server.effects ? "enabled" : "disabled (wlroots scene renderer)");
 	if (!startup && *server.config.startup) startup = server.config.startup;
-	if (startup) spawn(startup);
+	if (startup) startup_pid = start_session_command(startup);
 	if (reload.path) {
 		reload.timer = wl_event_loop_add_timer(loop, reload_config, &reload);
 		if (reload.timer) wl_event_source_timer_update(reload.timer, 200);
@@ -539,6 +596,7 @@ int main(int argc, char **argv) {
 	status = EXIT_SUCCESS;
 
 cleanup:
+	stop_session_command(startup_pid);
 	if (reload.timer) wl_event_source_remove(reload.timer);
 	config_files_finish(&reload.files);
 	free(default_path);
@@ -548,6 +606,11 @@ cleanup:
 	}
 	if (sigterm) {
 		wl_event_source_remove(sigterm);
+	}
+	if (server.xwayland) {
+		wl_display_set_global_filter(server.display, NULL, NULL);
+		wl_list_remove(&server.new_x11_surface.link);
+		wlr_xwayland_destroy(server.xwayland);
 	}
 	wl_display_destroy_clients(server.display);
 	if (server.new_decoration.notify) wl_list_remove(&server.new_decoration.link);

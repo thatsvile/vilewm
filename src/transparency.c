@@ -95,7 +95,7 @@ static bool save_apps(struct server *server) {
 }
 
 float view_opacity(struct view *view) {
-	if (find_app(view->server, view->xdg->app_id)) {
+	if (find_app(view->server, view_app_id(view))) {
 		return view->rule.has_opacity && view->rule.opacity < 1 ? 1 : view->server->config.opacity;
 	}
 	return view->rule.has_opacity ? view->rule.opacity : 1;
@@ -103,7 +103,7 @@ float view_opacity(struct view *view) {
 
 void toggle_app_transparency(struct view *view) {
 	if (!view) return;
-	const char *id = view->xdg->app_id;
+	const char *id = view_app_id(view);
 	if (!id || !*id) {
 		wlr_log(WLR_INFO, "%s", "Focused window has no app ID");
 		return;
@@ -122,7 +122,7 @@ void toggle_app_transparency(struct view *view) {
 	}
 	struct view *other;
 	wl_list_for_each(other, &server->views, link) {
-		if (other->mapped && other->output && other->xdg->app_id && !strcmp(other->xdg->app_id, id)) {
+		if (other->mapped && other->output && view_app_id(other) && !strcmp(view_app_id(other), id)) {
 			refresh_view_opacity(other);
 			effects_damage_view(other);
 		}
