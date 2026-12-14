@@ -12,9 +12,9 @@
 void config_defaults(struct config *cfg) {
 	*cfg = (struct config){.passes = 3, .offset = 2, .inner_gap = 18, .outer_gap = 18, .border = 1, .corner_radius = 12,
 		.cursor_size = 24, .repeat_rate = 30, .repeat_delay = 300, .hover_offscreen_limit = 50,
-		.opacity = .91, .tile_width = .58, .shadows = true,
+		.opacity = .91, .tile_width = .58, .shadows = true, .animations = true, .animation_speed = 1,
 		.active = {.36, .59, .78}, .inactive = {.13, .19, .27}, .terminal = "foot",
-		.title_height = 24, .title_padding = 8, .title_font_size = 14, .title_font = "Monospace",
+		.decorations = DECORATION_AUTO, .title_height = 24, .title_padding = 8, .title_font_size = 14, .title_font = "Monospace",
 		.title_focused_text = {.048, .063, .096}, .title_unfocused_text = {.9, .9, .9}};
 }
 
@@ -84,6 +84,14 @@ static bool window_setting(struct window_rule *rule, const char *key, const char
 	if (!strcmp(key, "open-maximized")) return rule_flag(&rule->maximized, value);
 	if (!strcmp(key, "open-focused")) return rule_flag(&rule->focus, value);
 	if (!strcmp(key, "blur")) return rule_flag(&rule->blur, value);
+	if (!strcmp(key, "decorations")) {
+		if (!strcmp(value, "vilewm")) rule->decorations = DECORATION_VILEWM;
+		else if (!strcmp(value, "application")) rule->decorations = DECORATION_APPLICATION;
+		else if (!strcmp(value, "auto")) rule->decorations = DECORATION_AUTO;
+		else return false;
+		rule->has_decorations = true;
+		return true;
+	}
 	double x;
 	if (!strcmp(key, "opacity")) {
 		if (!number(value, 0, 1, &x)) return false;
@@ -126,6 +134,8 @@ static bool setting(struct config *cfg, struct monitor_config *m, const char *se
 	if (MATCH(s, k)) { if (!number(value, lo, hi, &x) || (integer && x != floor(x))) return false; cfg->field = x; return true; }
 #define FLAG(s, k, field) \
 	if (MATCH(s, k)) { if (!strcmp(value, "true")) cfg->field = true; else if (!strcmp(value, "false")) cfg->field = false; else return false; return true; }
+	NUM("animations", "speed", animation_speed, .1, 10, false)
+	FLAG("animations", "enabled", animations)
 	NUM("blur", "passes", passes, 0, 6, true)
 	NUM("blur", "offset", offset, .5, 8, false)
 	if (MATCH("layout", "gap")) {
@@ -163,7 +173,8 @@ static bool setting(struct config *cfg, struct monitor_config *m, const char *se
 	if (MATCH("decorations", "font"))
 		return copy_setting(cfg->title_font, sizeof(cfg->title_font), value);
 	if (MATCH("decorations", "mode")) {
-		if (!strcmp(value, "application")) cfg->decorations = DECORATION_APPLICATION;
+		if (!strcmp(value, "auto")) cfg->decorations = DECORATION_AUTO;
+		else if (!strcmp(value, "application")) cfg->decorations = DECORATION_APPLICATION;
 		else if (!strcmp(value, "vilewm")) cfg->decorations = DECORATION_VILEWM;
 		else if (!strcmp(value, "none")) cfg->decorations = DECORATION_NONE;
 		else return false;
@@ -329,7 +340,7 @@ static bool load_file(struct config *cfg, const char *path, bool required,
 				rule->corner_radius = -1;
 				layer = rule;
 				cfg->layer_rule_count++;
-			} else if (strcmp(section, "blur") && strcmp(section, "layout") &&
+			} else if (strcmp(section, "animations") && strcmp(section, "blur") && strcmp(section, "layout") &&
 					strcmp(section, "appearance") && strcmp(section, "decorations") && strcmp(section, "input") &&
 					strcmp(section, "session") && strcmp(section, "bindings")) goto invalid;
 			continue;

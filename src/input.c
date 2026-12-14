@@ -15,6 +15,9 @@
 #include <wlr/types/wlr_data_device.h>
 #include <wlr/types/wlr_keyboard.h>
 #include <wlr/types/wlr_pointer.h>
+#include <wlr/types/wlr_pointer_constraints_v1.h>
+#include <wlr/types/wlr_relative_pointer_v1.h>
+#include <wlr/util/region.h>
 #include <wlr/types/wlr_output_layout.h>
 #include <wlr/types/wlr_primary_selection.h>
 #include <wlr/types/wlr_seat.h>
@@ -42,6 +45,100 @@ static struct view *hit(struct server *server, struct wlr_surface **surface,
 	return NULL;
 }
 
+static void clear_constraint(struct server *server, bool deactivate) {
+	struct wlr_pointer_constraint_v1 *constraint = server->constraint;
+	if (!constraint) return;
+	server->constraint = NULL;
+	wl_list_remove(&server->constraint_destroy.link);
+	wl_list_remove(&server->constraint_region.link);
+	if (deactivate) wlr_pointer_constraint_v1_send_deactivated(constraint);
+}
+
+static void destroy_constraint(struct wl_listener *listener, void *data) {
+	(void)data;
+	struct server *server = wl_container_of(listener, server, constraint_destroy);
+	struct wlr_pointer_constraint_v1 *constraint = server->constraint;
+	if (constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED &&
+			constraint->current.cursor_hint.enabled &&
+			server->seat->pointer_state.focused_surface == constraint->surface) {
+		struct wlr_surface *surface;
+		double sx, sy;
+		hit(server, &surface, &sx, &sy, NULL);
+		if (surface == constraint->surface) {
+			double x = constraint->current.cursor_hint.x, y = constraint->current.cursor_hint.y;
+			if (wlr_cursor_warp(server->cursor, NULL, server->cursor->x + x - sx, server->cursor->y + y - sy))
+				wlr_seat_pointer_warp(server->seat, x, y);
+		}
+	}
+	clear_constraint(server, false);
+}
+
+static bool constraint_contains(struct wlr_pointer_constraint_v1 *constraint, double x, double y) {
+	return pixman_region32_contains_point(&constraint->region, floor(x), floor(y), NULL);
+}
+
+static void constraint_region_changed(struct wl_listener *listener, void *data) {
+	(void)data;
+	struct server *server = wl_container_of(listener, server, constraint_region);
+	struct wlr_seat_pointer_state *pointer = &server->seat->pointer_state;
+	if (!constraint_contains(server->constraint, pointer->sx, pointer->sy))
+		clear_constraint(server, true);
+}
+
+static void update_constraint(struct server *server) {
+	struct wlr_seat_pointer_state *pointer = &server->seat->pointer_state;
+	if (server->grabbed || wlr_seat_pointer_has_grab(server->seat)) {
+		clear_constraint(server, true);
+		return;
+	}
+	if (server->constraint && server->constraint->surface == pointer->focused_surface) return;
+	clear_constraint(server, true);
+	if (!pointer->focused_surface) return;
+
+	struct wlr_pointer_constraint_v1 *constraint = wlr_pointer_constraints_v1_constraint_for_surface(
+		server->pointer_constraints, pointer->focused_surface, server->seat);
+	if (!constraint) return;
+	struct wlr_surface *surface;
+	double sx, sy;
+	struct view *view = hit(server, &surface, &sx, &sy, NULL);
+	if (surface != constraint->surface || (view && view != server->focused)) return;
+	if (pixman_region32_not_empty(&constraint->current.region))
+		pixman_region32_intersect(&constraint->region, &surface->input_region, &constraint->current.region);
+	else
+		pixman_region32_copy(&constraint->region, &surface->input_region);
+	if (!constraint_contains(constraint, sx, sy)) return;
+	server->constraint = constraint;
+	LISTEN(&constraint->events.destroy, server->constraint_destroy, destroy_constraint);
+	LISTEN(&constraint->events.set_region, server->constraint_region, constraint_region_changed);
+	wlr_pointer_constraint_v1_send_activated(constraint);
+}
+
+static void new_constraint(struct wl_listener *listener, void *data) {
+	struct server *server = wl_container_of(listener, server, new_constraint);
+	struct wlr_pointer_constraint_v1 *constraint = data;
+	if (constraint->seat == server->seat) update_constraint(server);
+}
+
+static void constraint_keyboard_focus(struct wl_listener *listener, void *data) {
+	struct server *server = wl_container_of(listener, server, constraint_keyboard_focus);
+	struct wlr_seat_keyboard_focus_change_event *event = data;
+	if (server->constraint && event->old_surface && event->old_surface != event->new_surface &&
+			wl_resource_get_client(event->old_surface->resource) ==
+			wl_resource_get_client(server->constraint->surface->resource))
+		clear_constraint(server, true);
+}
+
+static bool keep_cursor_in_region(struct server *server, double *dx, double *dy) {
+	if (!server->constraint) return true;
+	if (server->constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED) return false;
+	double sx = server->seat->pointer_state.sx, sy = server->seat->pointer_state.sy, x, y;
+	if (!wlr_region_confine(&server->constraint->region, sx, sy, sx + *dx, sy + *dy, &x, &y))
+		return false;
+	*dx = x - sx;
+	*dy = y - sy;
+	return *dx || *dy;
+}
+
 static void capabilities(struct server *server) {
 	uint32_t caps = 0;
 	if (server->pointers) {
@@ -56,19 +153,25 @@ static void capabilities(struct server *server) {
 void start_grab(struct view *view, uint32_t edges, uint32_t button) {
 	struct server *server = view->server;
 	if (!view_on_workspace(view, view->output) || view->fullscreened ||
-			view->maximized || server->grabbed) {
+			(view->maximized && edges) || server->grabbed) {
 		return;
 	}
 	focus_view(server, view);
 	server->grabbed = view;
+	clear_constraint(server, true);
 	server->tile_drag_moved = false;
+	server->last_grab_resize = 0;
+	server->grab_resize_pending = false;
+	if (server->grab_resize_timer) wl_event_source_timer_update(server->grab_resize_timer, 0);
 	server->grab_box = (struct wlr_box){view->tree->node.x, view->tree->node.y,
 		view->geometry.width, view->geometry.height};
 	server->grab_x = server->cursor->x;
 	server->grab_y = server->cursor->y;
 	server->grab_centered = edges && column_is_centered(view);
-	if (!view->is_floating && (edges & WLR_EDGE_BOTTOM) && column_last_row(view)) {
-		edges = (edges & ~WLR_EDGE_BOTTOM) | WLR_EDGE_TOP;
+	if (edges && view_is_tiled(view)) {
+		server->grab_box.width = view->target.width;
+		server->grab_box.height = view->target.height;
+		edges = prepare_column_resize(view, edges);
 	}
 	server->grab_edges = edges;
 	server->grab_button = button;
@@ -83,6 +186,15 @@ static void drag(struct server *server) {
 	int dx = lround(server->cursor->x - server->grab_x);
 	int dy = lround(server->cursor->y - server->grab_y);
 	uint32_t edges = server->grab_edges;
+	if (view->maximized) {
+		if (hypot(dx, dy) < 6) return;
+		double anchor = (server->grab_x - box.x) / fmax(1, box.width);
+		set_maximized(view, false);
+		box.x = lround(server->grab_x - view->target.width * fmin(1, fmax(0, anchor)));
+		box.width = view->target.width;
+		box.height = view->target.height;
+		server->grab_box = box;
+	}
 	if (!view->is_floating) {
 		if (edges) {
 			int width = 0, height = 0;
@@ -95,7 +207,7 @@ static void drag(struct server *server) {
 				width = fmax(80, box.width + delta);
 			}
 			if (edges & (WLR_EDGE_TOP | WLR_EDGE_BOTTOM))
-				height = fmax(50, box.height + ((edges & WLR_EDGE_TOP) ? -dy : dy));
+				height = fmax(1, box.height + ((edges & WLR_EDGE_TOP) ? -dy : dy));
 			resize_view(view, width, height);
 		} else {
 			if (!server->tile_drag_moved && hypot(dx, dy) < 6) return;
@@ -141,6 +253,27 @@ static void drag(struct server *server) {
 	}
 }
 
+static int apply_grab_resize(void *data) {
+	struct server *server = data;
+	if (!server->grab_resize_pending) return 0;
+	server->grab_resize_pending = false;
+	if (server->grabbed && server->grab_edges) {
+		server->last_grab_resize = monotime();
+		drag(server);
+	}
+	return 0;
+}
+
+static void queue_grab_resize(struct server *server) {
+	/* Coalesce pointer events while keeping the client content live. */
+	double wait = server->last_grab_resize + 1.0 / 60 - monotime();
+	if (server->grab_resize_pending) return;
+	server->grab_resize_pending = true;
+	if (!server->grab_resize_timer || wait <= 0 ||
+			wl_event_source_timer_update(server->grab_resize_timer, ceil(wait * 1000)) < 0)
+		apply_grab_resize(server);
+}
+
 static bool hover_visible(struct view *view) {
 	if (!view_is_tiled(view)) return true;
 	if (view->geometry.width <= 0) return false;
@@ -155,9 +288,11 @@ static bool hover_visible(struct view *view) {
 
 static void position_pointer(struct server *server, uint32_t time, bool allow_hover) {
 	if (server->grabbed) {
-		drag(server);
+		if (!server->grab_edges) drag(server);
+		else if (allow_hover) queue_grab_resize(server);
 		return;
 	}
+	if (server->constraint && server->constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED) return;
 	double sx = 0, sy = 0;
 	struct wlr_surface *surface;
 	struct view *view = hit(server, &surface, &sx, &sy, NULL);
@@ -173,6 +308,7 @@ static void position_pointer(struct server *server, uint32_t time, bool allow_ho
 	} else {
 		wlr_seat_pointer_notify_clear_focus(server->seat);
 	}
+	update_constraint(server);
 }
 
 void update_pointer(struct server *server, uint32_t time) {
@@ -183,8 +319,13 @@ void update_pointer(struct server *server, uint32_t time) {
 static void motion(struct wl_listener *listener, void *data) {
 	struct server *server = wl_container_of(listener, server, motion);
 	struct wlr_pointer_motion_event *event = data;
+	wlr_relative_pointer_manager_v1_send_relative_motion(server->relative_pointer, server->seat,
+		(uint64_t)event->time_msec * 1000, event->delta_x, event->delta_y,
+		event->unaccel_dx, event->unaccel_dy);
+	double dx = event->delta_x, dy = event->delta_y;
+	if (!keep_cursor_in_region(server, &dx, &dy)) return;
 	struct output *previous = pointer_output(server);
-	wlr_cursor_move(server->cursor, &event->pointer->base, event->delta_x, event->delta_y);
+	wlr_cursor_move(server->cursor, &event->pointer->base, dx, dy);
 	if (previous != pointer_output(server)) ipc_changed(server);
 	position_pointer(server, event->time_msec, true);
 }
@@ -193,7 +334,16 @@ static void absolute(struct wl_listener *listener, void *data) {
 	struct server *server = wl_container_of(listener, server, absolute);
 	struct wlr_pointer_motion_absolute_event *event = data;
 	struct output *previous = pointer_output(server);
-	wlr_cursor_warp_absolute(server->cursor, &event->pointer->base, event->x, event->y);
+	struct wlr_input_device *device = &event->pointer->base;
+	if (server->constraint) {
+		double x, y;
+		wlr_cursor_absolute_to_layout_coords(server->cursor, device, event->x, event->y, &x, &y);
+		double dx = x - server->cursor->x, dy = y - server->cursor->y;
+		if (!keep_cursor_in_region(server, &dx, &dy)) return;
+		wlr_cursor_move(server->cursor, device, dx, dy);
+	} else {
+		wlr_cursor_warp_absolute(server->cursor, device, event->x, event->y);
+	}
 	if (previous != pointer_output(server)) ipc_changed(server);
 	position_pointer(server, event->time_msec, true);
 }
@@ -228,20 +378,25 @@ static void button(struct wl_listener *listener, void *data) {
 		struct view *view = server->grabbed;
 		bool consumed = server->grab_button != 0;
 		server->grab_button = 0;
+		if (server->grab_edges) {
+			if (server->grab_resize_timer) wl_event_source_timer_update(server->grab_resize_timer, 0);
+			apply_grab_resize(server);
+		}
+		if (view_is_moving(view)) effects_damage_view(view);
 		server->grabbed = NULL;
 		if (server->grab_edges) {
 			if (view->xdg) wlr_xdg_toplevel_set_resizing(view->xdg, false);
-		} else if (!view->is_floating) {
-			if (server->tile_drag_moved) update_tile_drop(view, true);
+		} else {
+			if (!view->is_floating && server->tile_drag_moved) update_tile_drop(view, true);
 			clear_tile_drop(server);
-			layout_output(view->output);
+			finish_view_move(view);
 		}
 		if (consumed) {
 			update_pointer(server, event->time_msec);
 			return;
 		}
 	}
-	if (event->state == WL_POINTER_BUTTON_STATE_PRESSED && !server->grabbed &&
+	if (event->state == WL_POINTER_BUTTON_STATE_PRESSED && !server->grabbed && !server->constraint &&
 			!wlr_seat_pointer_has_grab(server->seat)) {
 		double sx = 0, sy = 0;
 		struct wlr_surface *surface;
@@ -265,6 +420,11 @@ static void button(struct wl_listener *listener, void *data) {
 				update_pointer(server, event->time_msec);
 				return;
 			}
+			if (event->button == BTN_LEFT && !surface &&
+					titlebar_contains(view, server->cursor->x, server->cursor->y)) {
+				start_grab(view, 0, event->button);
+				if (server->grabbed) return;
+			}
 			if (event->button == BTN_LEFT && !(modifiers & WLR_MODIFIER_LOGO) &&
 					!server->seat->pointer_state.button_count &&
 					click_in_scroll_margin(view, server->cursor->x)) {
@@ -273,8 +433,13 @@ static void button(struct wl_listener *listener, void *data) {
 			}
 			if ((modifiers & WLR_MODIFIER_LOGO) &&
 					(event->button == BTN_LEFT || event->button == BTN_RIGHT)) {
-				start_grab(view, event->button == BTN_LEFT ? 0 :
-					WLR_EDGE_RIGHT | WLR_EDGE_BOTTOM, event->button);
+				uint32_t edges = 0;
+				if (event->button == BTN_RIGHT) {
+					bool upper_tile = view_is_tiled(view) &&
+						server->cursor->y < view->tree->node.y + view->geometry.height * .5;
+					edges = WLR_EDGE_RIGHT | (upper_tile ? WLR_EDGE_TOP : WLR_EDGE_BOTTOM);
+				}
+				start_grab(view, edges, event->button);
 				if (server->grabbed) {
 					return;
 				}
@@ -576,6 +741,8 @@ static void new_input(struct wl_listener *listener, void *data) {
 static void pointer_focus(struct wl_listener *listener, void *data) {
 	struct server *server = wl_container_of(listener, server, pointer_focus);
 	struct wlr_seat_pointer_focus_change_event *event = data;
+	if (server->constraint && server->constraint->surface != event->new_surface)
+		clear_constraint(server, true);
 	if (server->default_cursor) return;
 	if (event->old_surface && event->new_surface &&
 			wl_resource_get_client(event->old_surface->resource) ==
@@ -607,6 +774,8 @@ static void primary_selection(struct wl_listener *listener, void *data) {
 }
 
 void setup_input(struct server *server) {
+	server->grab_resize_timer = wl_event_loop_add_timer(wl_display_get_event_loop(server->display),
+		apply_grab_resize, server);
 	server->cursor = wlr_cursor_create();
 	server->cursor_theme = wlr_xcursor_manager_create(NULL, server->config.cursor_size);
 	server->seat = wlr_seat_create(server->display, "seat0");
@@ -622,6 +791,8 @@ void setup_input(struct server *server) {
 	LISTEN(&server->cursor->events.swipe_update, server->swipe, swipe);
 	LISTEN(&server->seat->events.request_set_cursor, server->cursor_request, cursor_request);
 	LISTEN(&server->seat->pointer_state.events.focus_change, server->pointer_focus, pointer_focus);
+	LISTEN(&server->seat->keyboard_state.events.focus_change, server->constraint_keyboard_focus, constraint_keyboard_focus);
+	LISTEN(&server->pointer_constraints->events.new_constraint, server->new_constraint, new_constraint);
 	LISTEN(&server->seat->events.request_set_selection, server->selection, selection);
 	LISTEN(&server->seat->events.request_set_primary_selection,
 		server->primary_selection, primary_selection);

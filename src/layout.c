@@ -36,6 +36,21 @@ bool view_is_tiled(const struct view *view) {
 	return !view->is_floating && !view->fullscreened && !view->maximized;
 }
 
+bool view_is_moving(const struct view *view) {
+	const struct server *server = view->server;
+	return server->grabbed == view && !server->grab_edges && !view->maximized &&
+		(view->is_floating || server->tile_drag_moved);
+}
+
+static struct wlr_box view_bounds(struct view *view) {
+	if (view_is_moving(view)) {
+		struct wlr_box bounds;
+		wlr_output_layout_get_box(view->server->layout, NULL, &bounds);
+		return bounds;
+	}
+	return view->fullscreened ? output_box(view->output) : output_work_area(view->output);
+}
+
 struct wlr_surface *view_surface(const struct view *view) {
 	return view->x11 ? view->x11->surface : view->xdg->base->surface;
 }
@@ -98,16 +113,52 @@ void outline_color(const struct config *cfg, double focus, float color[static 4]
 	color[3] = .57f + (.88f - .57f) * focus;
 }
 
-static void border_color(struct view *view) {
+static void set_scene_border_color(struct view *view) {
 	float color[4];
-	outline_color(&view->server->config, view == view->server->focused, color);
-	color[3] = 1;
+	outline_color(&view->server->config, view->focus_highlight, color);
+	color[3] = view->alpha;
+	for (int i = 0; i < 3; i++) color[i] *= color[3];
 	wlr_scene_rect_set_color(view->border, color);
+}
+
+static void border_color(struct view *view) {
+	set_scene_border_color(view);
 	titlebar_invalidate(view);
 	if (view_on_workspace(view, view->output) && view->tree->node.enabled) {
-		struct wlr_box bounds = output_work_area(view->output);
+		struct wlr_box bounds = view_bounds(view);
 		titlebar_update(view, &bounds);
 	}
+}
+
+static void start_focus_fade(struct view *view, double now) {
+	view->focus_from = view->focus_highlight;
+	view->focus_started = now;
+	if (!view->server->config.animations) {
+		view->focus_started = 0;
+		view->focus_highlight = view == view->server->focused;
+		border_color(view);
+		effects_damage_outline(view);
+	} else if (view_on_workspace(view, view->output)) {
+		wlr_output_schedule_frame(view->output->wlr);
+	}
+}
+
+static bool animate_focus(struct view *view, double now) {
+	if (!view->focus_started) return false;
+	double target = view == view->server->focused ? 1 : 0;
+	double progress = animation_progress(&view->server->config, now - view->focus_started, .2);
+	double eased = progress * progress * (3 - 2 * progress);
+	double focus = view->focus_from + (target - view->focus_from) * eased;
+	if (progress == 1) {
+		focus = target;
+		view->focus_started = 0;
+	}
+	if (focus != view->focus_highlight) {
+		view->focus_highlight = focus;
+		border_color(view);
+		effects_damage_outline(view);
+	}
+	return progress < 1 && focus != target;
 }
 
 /* Scene order is shared by both renderers and pointer hit testing. */
@@ -146,10 +197,14 @@ static void opacity(struct wlr_scene_buffer *buffer, int x, int y, void *data) {
 	(void)x;
 	(void)y;
 	struct view *view = data;
-	wlr_scene_buffer_set_opacity(buffer, view->fullscreened ? 1 : view->alpha * view_opacity(view));
+	struct wlr_scene_surface *scene = wlr_scene_surface_try_from_buffer(buffer);
+	if (scene && wlr_surface_get_root_surface(scene->surface) == view_surface(view))
+		wlr_scene_buffer_set_opacity(buffer, view->surface_opacity);
 }
 
 void refresh_view_opacity(struct view *view) {
+	float app_opacity = animated_view_opacity(view, monotime());
+	view->surface_opacity = view->alpha * (view->fullscreened ? 1 : app_opacity);
 	wlr_scene_node_for_each_buffer(&view->content->node, opacity, view);
 }
 
@@ -168,6 +223,10 @@ static void resolve_window_rule(struct view *view) {
 		if (rule->maximized) result.maximized = rule->maximized;
 		if (rule->focus) result.focus = rule->focus;
 		if (rule->blur) result.blur = rule->blur;
+		if (rule->has_decorations) {
+			result.has_decorations = true;
+			result.decorations = rule->decorations;
+		}
 		if (rule->width) result.width = rule->width;
 		if (rule->height) result.height = rule->height;
 		if (rule->has_opacity) {
@@ -176,6 +235,7 @@ static void resolve_window_rule(struct view *view) {
 		}
 	}
 	view->rule = result;
+	refresh_view_decoration(view);
 }
 
 static void place(struct view *view);
@@ -196,10 +256,30 @@ void refresh_view_config(struct view *view) {
 	}
 }
 
+static void reflow_titlebar(struct view *view) {
+	if (view_on_workspace(view, view->output)) {
+		layout_output(view->output);
+		place(view);
+		effects_damage_view(view);
+	}
+}
+
+void set_negotiated_titlebar(struct view *view, bool enabled) {
+	if (view->negotiated_titlebar == enabled) return;
+	int old_height = titlebar_height(view);
+	effects_damage_view(view);
+	view->negotiated_titlebar = enabled;
+	if (old_height != titlebar_height(view) && view->mapped && view->output)
+		reflow_titlebar(view);
+}
+
 static void update_window_metadata(struct view *view) {
 	ipc_changed(view->server);
+	int old_height = titlebar_height(view);
+	effects_damage_view(view);
+	resolve_window_rule(view);
 	if (view->mapped && view->output) {
-		resolve_window_rule(view);
+		if (old_height != titlebar_height(view)) reflow_titlebar(view);
 		refresh_view_opacity(view);
 		titlebar_invalidate(view);
 		place(view);
@@ -223,7 +303,7 @@ static void place(struct view *view) {
 	if (!view_on_workspace(view, view->output)) {
 		return;
 	}
-	struct wlr_box bounds = view->fullscreened ? output_box(view->output) : output_work_area(view->output);
+	struct wlr_box bounds = view_bounds(view);
 	bool scrolls = !view->is_floating && !view->fullscreened && !view->maximized;
 	int x = lround(view->x - (scrolls ? view->output->scroll : 0));
 	int y = lround(view->y);
@@ -251,6 +331,7 @@ static void place(struct view *view) {
 	if (show_border) {
 		wlr_scene_node_set_position(&view->border->node, visible.x - x, visible.y - y);
 		wlr_scene_rect_set_size(view->border, visible.width, visible.height);
+		set_scene_border_color(view);
 	}
 	wlr_scene_node_set_enabled(&view->border->node, show_border);
 	titlebar_update(view, &bounds);
@@ -259,7 +340,7 @@ static void place(struct view *view) {
 	struct wlr_box clip = {bounds.x - x + geo.x, bounds.y - y + geo.y,
 		bounds.width, bounds.height};
 	wlr_scene_subsurface_tree_set_clip(&view->content->node, &clip);
-	wlr_scene_node_for_each_buffer(&view->content->node, opacity, view);
+	refresh_view_opacity(view);
 }
 
 void move_view_to_output(struct view *view, struct output *destination) {
@@ -286,6 +367,7 @@ void move_view_to_output(struct view *view, struct output *destination) {
 		destination->workspace->focused = view;
 		view->server->workspace_output = destination;
 	}
+	fade_view_in(view);
 	if (source) {
 		workspace_prune(source);
 		layout_output(source);
@@ -300,13 +382,16 @@ static struct output *spawn_output(struct server *server) {
 }
 
 void move_tile_preview(struct view *view, double x, double y) {
-	struct wlr_box box = output_work_area(view->output);
-	if (wlr_box_empty(&box)) return;
 	effects_damage_view(view);
-	view->x = clamp(lround(x), box.x - view->target.width + 1, box.x + box.width - 1) +
-		view->output->scroll;
-	view->y = clamp(lround(y), box.y - view->target.height + 1, box.y + box.height - 1);
+	view->x = lround(x) + view->output->scroll;
+	view->y = lround(y);
 	stack_view(view);
+	place(view);
+	effects_damage_view(view);
+}
+
+void finish_view_move(struct view *view) {
+	layout_output(view->output);
 	place(view);
 	effects_damage_view(view);
 }
@@ -402,7 +487,7 @@ void layout_output(struct output *output) {
 			int weight = view->stack_height > 0 ? view->stack_height : 100;
 			int minimum = (int)fmax(1, view_size_hints(view).min_height) + title;
 			minimum_height -= minimum;
-			int height = clamp((int)((double)remaining_height * weight / remaining_weight),
+			int height = clamp((int)((int64_t)remaining_height * weight / remaining_weight),
 				minimum, remaining_height - minimum_height);
 			target = (struct wlr_box){column_x, row_y + title, column_width, height - title};
 			row_y += height + separation;
@@ -416,15 +501,15 @@ void layout_output(struct output *output) {
 			(server->grabbed == view || (view_is_tiled(view) &&
 			view_is_tiled(server->grabbed) && same_column(view, server->grabbed)));
 		bool size_changed = target.width != view->target.width || target.height != view->target.height;
-		resize_changed |= size_changed && server->animate_resize;
-		if (server->animate_resize && view->requested_width > 0 && size_changed &&
+		resize_changed |= size_changed && server->animate_resize && cfg->animations;
+		if (cfg->animations && server->animate_resize && view->requested_width > 0 && size_changed &&
 				!view->animating_size) {
 			view->animated_width = view->geometry.width > 0 ? view->geometry.width : view->requested_width;
 			view->animated_height = view->geometry.height > 0 ? view->geometry.height : view->requested_height;
 			view->animating_size = true;
 		}
 		view->target = target;
-		if (direct_resize || view->fullscreened || view->maximized) {
+		if (!cfg->animations || direct_resize || view->fullscreened || view->maximized) {
 			view->animating_size = false;
 		}
 		if (!view->animating_size) {
@@ -435,7 +520,7 @@ void layout_output(struct output *output) {
 		if (view->xdg && view->xdg->scheduled.tiled != edges) {
 			wlr_xdg_toplevel_set_tiled(view->xdg, edges);
 		}
-		if (!view->positioned || direct_resize || (server->grabbed == view && view->is_floating) || view->fullscreened) {
+		if (!cfg->animations || !view->positioned || direct_resize || (server->grabbed == view && view->is_floating) || view->fullscreened) {
 			effects_damage_view(view);
 			view->x = target.x;
 			view->y = target.y;
@@ -483,6 +568,7 @@ void focus_view(struct server *server, struct view *view) {
 		return;
 	}
 	struct view *previous = server->focused;
+	double now = monotime();
 	server->focused = view;
 	if (view) {
 		view->workspace->focused = view;
@@ -490,8 +576,7 @@ void focus_view(struct server *server, struct view *view) {
 	}
 	if (previous) {
 		if (previous->xdg) wlr_xdg_toplevel_set_activated(previous->xdg, false);
-		border_color(previous);
-		effects_damage_outline(previous);
+		start_focus_fade(previous, now);
 	}
 	ipc_changed(server);
 	sync_keyboard_focus(server);
@@ -499,11 +584,9 @@ void focus_view(struct server *server, struct view *view) {
 	if (needs_raise(view)) {
 		effects_damage_view(view);
 		stack_view(view);
-	} else {
-		effects_damage_outline(view);
 	}
 	if (view->xdg) wlr_xdg_toplevel_set_activated(view->xdg, true);
-	border_color(view);
+	start_focus_fade(view, now);
 	reveal_view(view);
 }
 
@@ -569,11 +652,12 @@ bool animate(struct output *output, double now) {
 		dt = frame_interval;
 	}
 	output->tick = now;
-	double factor = 1 - exp(-16 * dt);
+	const struct config *cfg = &output->server->config;
+	double factor = cfg->animations ? 1 - exp(-16 * dt * cfg->animation_speed) : 1;
 	double layout_factor = factor;
 	if (output->resize_started) {
 		/* Synchronize client resize, surrounding tiles, and scroll. */
-		double progress = fmin(1, fmax(0, (now - output->resize_started) / .13));
+		double progress = fmax(output->resize_progress, animation_progress(cfg, now - output->resize_started, .13));
 		double tail = (1 - progress) / (1 - output->resize_progress);
 		layout_factor = 1 - tail * tail * tail;
 		output->resize_progress = progress;
@@ -586,16 +670,28 @@ bool animate(struct output *output, double now) {
 	double step = fmax(fabs(remaining) * layout_factor, 1 / output->wlr->scale);
 	output->scroll = fabs(remaining) <= step ? output->scroll_goal :
 		old_scroll + copysign(step, remaining);
-	bool moving = output->scroll != output->scroll_goal;
+	bool moving = animate_scene_fades(output, now);
+	moving |= animate_drop_indicator(output, now);
+	moving |= output->scroll != output->scroll_goal;
 	struct view *view;
 	wl_list_for_each(view, &output->server->views, link) {
 		if (!view_on_workspace(view, output)) {
 			continue;
 		}
-		if (output->server->grabbed == view && !output->server->grab_edges && view_is_tiled(view)) {
-			continue;
+		moving |= animate_focus(view, now);
+		if (view->title_fade_started && view->titlebar->node.enabled) {
+			struct wlr_box bounds = view_bounds(view);
+			titlebar_update(view, &bounds);
+			effects_damage_outline(view);
+			moving |= view->title_fade_started != 0 && view->titlebar->node.enabled;
 		}
-		if (view->animating_size) {
+		if (view->opacity_started) {
+			refresh_view_opacity(view);
+			effects_damage_view(view);
+			moving |= view->opacity_started != 0;
+		}
+		bool moving_tile = output->server->grabbed == view && !output->server->grab_edges && view_is_tiled(view);
+		if (view->animating_size && !moving_tile) {
 			view->animated_width = approach(view->animated_width, view->target.width, layout_factor);
 			view->animated_height = approach(view->animated_height, view->target.height, layout_factor);
 			configure(view, lround(view->animated_width), lround(view->animated_height));
@@ -603,26 +699,12 @@ bool animate(struct output *output, double now) {
 				view->animated_height != view->target.height;
 			moving |= view->animating_size;
 		}
-		double x = approach(view->x, view->target.x, layout_factor);
-		double y = approach(view->y, view->target.y, layout_factor);
+		double x = moving_tile ? view->x : approach(view->x, view->target.x, layout_factor);
+		double y = moving_tile ? view->y : approach(view->y, view->target.y, layout_factor);
 		double alpha = view->alpha + (1 - view->alpha) * factor;
 		if (alpha > .994) {
 			alpha = 1;
 		}
-		double focus_target = view == output->server->focused ? 1 : 0;
-		double focus = focus_target;
-		if (output->server->effects && !output->gpu.failed &&
-				output->server->repaint_mode != SCENE_REFERENCE && view->tree->node.enabled &&
-				!view->fullscreened && !titlebar_height(view)) {
-			focus = focus_target + (view->focus_highlight - focus_target) * exp(-34 * dt);
-			if (fabs(focus - focus_target) < .012) {
-				focus = focus_target;
-			}
-			if (focus != view->focus_highlight) {
-				effects_damage_outline(view);
-			}
-		}
-		view->focus_highlight = focus;
 		bool uses_scroll = !view->is_floating && !view->fullscreened && !view->maximized;
 		int old_x = lround(view->x - (uses_scroll ? old_scroll : 0));
 		int new_x = lround(x - (uses_scroll ? output->scroll : 0));
@@ -642,7 +724,7 @@ bool animate(struct output *output, double now) {
 			place(view);
 			effects_damage_view(view);
 		}
-		moving |= x != view->target.x || y != view->target.y || alpha != 1 || focus != focus_target;
+		moving |= (!moving_tile && (x != view->target.x || y != view->target.y)) || alpha != 1;
 	}
 	return moving;
 }
@@ -687,15 +769,20 @@ static void map(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct view *view = wl_container_of(listener, view, map);
 	opening_rules(view);
+	sync_view_decoration(view);
 	view->mapped = true;
 	ipc_changed(view->server);
 	view->focus_highlight = 0;
+	view->focus_started = 0;
+	view->opacity_started = 0;
+	view->title_fade_started = 0;
+	border_color(view);
 	view->geometry = surface_geometry(view);
 	view->positioned = false;
 	if (!view->output) {
 		view->output = spawn_output(view->server);
 	}
-	view->alpha = view->server->effects && !view->fullscreened ? .12 : 1;
+	view->alpha = view->server->config.animations && !view->fullscreened ? .12 : 1;
 	if (view->output) {
 		view->workspace = view->output->workspace;
 		struct wlr_xdg_toplevel *parent = view->xdg ? view->xdg->parent : NULL;
@@ -724,6 +811,8 @@ static void unmap(struct wl_listener *listener, void *data) {
 	struct view *view = wl_container_of(listener, view, unmap);
 	struct server *server = view->server;
 	effects_damage_view(view);
+	if (view_on_workspace(view, view->output) && view->tree->node.enabled)
+		fade_view_out(view, &view->tree->node, &view->content->node);
 	view->mapped = false;
 	ipc_changed(view->server);
 	view->animating_size = false;
@@ -763,6 +852,7 @@ static void commit(struct wl_listener *listener, void *data) {
 		opening_rules(view);
 		wlr_xdg_surface_schedule_configure(view->xdg->base);
 	}
+	sync_view_decoration(view);
 	if (view->mapped && view->output) {
 		struct wlr_box geometry = surface_geometry(view);
 		if (geometry.width != view->geometry.width || geometry.height != view->geometry.height ||
@@ -822,12 +912,16 @@ static void request_resize(struct wl_listener *listener, void *data) {
 
 void set_maximized(struct view *view, bool maximized) {
 	if (view->xdg && !view->xdg->base->initialized) return;
+	bool changed = view->maximized != maximized;
 	effects_damage_view(view);
+	if (changed && view_on_workspace(view, view->output) && view->tree->node.enabled)
+		fade_view_out(view, &view->tree->node, NULL);
 	view->maximized = maximized;
 	stack_view(view);
 	titlebar_invalidate(view);
 	notify_maximized(view);
 	if (view->output && view->mapped) {
+		if (changed) fade_view_in(view);
 		view->positioned = false;
 		layout_output(view->output);
 		if (view == view->server->focused) reveal_view(view);
@@ -844,12 +938,16 @@ void set_fullscreen(struct view *view, bool fullscreen) {
 	if (view->xdg && !view->xdg->base->initialized) {
 		return;
 	}
+	bool changed = view->fullscreened != fullscreen;
 	effects_damage_view(view);
+	if (changed && view_on_workspace(view, view->output) && view->tree->node.enabled)
+		fade_view_out(view, &view->tree->node, NULL);
 	view->animating_size = false;
 	view->fullscreened = fullscreen;
 	stack_view(view);
 	notify_fullscreen(view);
 	if (view->output && view->mapped) {
+		if (changed) fade_view_in(view);
 		view->positioned = false;
 		layout_output(view->output);
 		focus_view(view->server, view);
@@ -901,8 +999,12 @@ static void new_toplevel(struct wl_listener *listener, void *data) {
 		return;
 	}
 	view->xdg = xdg;
+	struct wlr_surface *surface = xdg->base->surface;
+	/* Retain the last visible buffers before the scene helper unmaps them. */
+	LISTEN(&surface->events.unmap, view->unmap, unmap);
 	view->content = wlr_scene_xdg_surface_create(view->tree, xdg->base);
 	if (!view->content) {
+		wl_list_remove(&view->unmap.link);
 		wl_list_remove(&view->link);
 		wlr_scene_node_destroy(&view->tree->node);
 		free(view);
@@ -910,9 +1012,7 @@ static void new_toplevel(struct wl_listener *listener, void *data) {
 		return;
 	}
 	xdg->base->data = view->content;
-	struct wlr_surface *surface = xdg->base->surface;
 	LISTEN(&surface->events.map, view->map, map);
-	LISTEN(&surface->events.unmap, view->unmap, unmap);
 	LISTEN(&surface->events.commit, view->commit, commit);
 	LISTEN(&xdg->events.destroy, view->destroy, destroy);
 	LISTEN(&xdg->events.set_app_id, view->app_id, app_id_changed);
@@ -938,12 +1038,44 @@ static void update_x11_popups(struct server *server) {
 	}
 }
 
+static struct output *x11_popup_output(struct view *view) {
+	struct view *parent = view->x11->parent ? view->x11->parent->data : NULL;
+	if (parent && parent->output) return parent->output;
+	struct wlr_output *wlr = wlr_output_layout_output_at(view->server->layout, view->x11->x, view->x11->y);
+	struct output *output;
+	wl_list_for_each(output, &view->server->outputs, link) {
+		if (output->wlr == wlr) return output;
+	}
+	return NULL;
+}
+
+static void x11_update_management(struct view *view) {
+	struct server *server = view->server;
+	bool unmanaged = view->tree->node.parent == server->x11_popups;
+	if (view->x11->override_redirect == unmanaged) return;
+
+	if (unmanaged) {
+		wlr_scene_node_reparent(&view->tree->node, server->windows);
+		wl_list_insert(server->views.prev, &view->link);
+		stack_view(view);
+	} else {
+		wl_list_remove(&view->link);
+		wl_list_init(&view->link);
+		view->output = NULL;
+		wlr_scene_node_set_enabled(&view->border->node, false);
+		wlr_scene_node_set_enabled(&view->titlebar->node, false);
+		wlr_scene_node_reparent(&view->tree->node, server->x11_popups);
+	}
+}
+
 static void x11_map(struct wl_listener *listener, void *data) {
 	struct view *view = wl_container_of(listener, view, map);
 	struct wlr_xwayland_surface *x11 = view->x11;
+	x11_update_management(view);
 	if (view->tree->node.parent == view->server->x11_popups) {
 		view->mapped = true;
 		x11_popup_geometry(view);
+		fade_scene_in(x11_popup_output(view), &view->tree->node);
 		return;
 	}
 	view->fullscreened = x11->fullscreen;
@@ -961,6 +1093,8 @@ static void x11_map(struct wl_listener *listener, void *data) {
 static void x11_unmap(struct wl_listener *listener, void *data) {
 	struct view *view = wl_container_of(listener, view, unmap);
 	if (view->tree->node.parent == view->server->x11_popups) {
+		if (view->tree->node.enabled)
+			fade_scene_out(x11_popup_output(view), &view->tree->node, &view->content->node);
 		view->mapped = false;
 		x11_popup_geometry(view);
 		return;
@@ -969,19 +1103,34 @@ static void x11_unmap(struct wl_listener *listener, void *data) {
 	update_x11_popups(view->server);
 }
 
+static void x11_set_override_redirect(struct wl_listener *listener, void *data) {
+	(void)data;
+	struct view *view = wl_container_of(listener, view, set_override_redirect);
+	bool unmanaged = view->tree->node.parent == view->server->x11_popups;
+	if (view->x11->override_redirect == unmanaged) return;
+
+	/* X11 clients can change this attribute after creating the window.
+	 * Leave the old layout before remapping the same surface in its new role. */
+	bool mapped = view->mapped;
+	if (mapped) x11_unmap(&view->unmap, NULL);
+	x11_update_management(view);
+	if (mapped) x11_map(&view->map, NULL);
+}
+
 static void x11_associate(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct view *view = wl_container_of(listener, view, associate);
 	struct wlr_surface *surface = view_surface(view);
+	LISTEN(&surface->events.unmap, view->unmap, x11_unmap);
 	view->content = wlr_scene_tree_create(view->tree);
 	if (!view->content || !wlr_scene_subsurface_tree_create(view->content, surface)) {
+		wl_list_remove(&view->unmap.link);
 		if (view->content) wlr_scene_node_destroy(&view->content->node);
 		view->content = NULL;
 		wl_resource_post_no_memory(surface->resource);
 		return;
 	}
 	LISTEN(&surface->events.map, view->map, x11_map);
-	LISTEN(&surface->events.unmap, view->unmap, x11_unmap);
 	LISTEN(&surface->events.commit, view->commit, commit);
 	if (surface->mapped) x11_map(&view->map, NULL);
 }
@@ -1013,6 +1162,7 @@ static void x11_destroy(struct wl_listener *listener, void *data) {
 	wl_list_remove(&view->request_configure.link);
 	wl_list_remove(&view->request_activate.link);
 	wl_list_remove(&view->set_geometry.link);
+	wl_list_remove(&view->set_override_redirect.link);
 	wl_list_remove(&view->move.link);
 	wl_list_remove(&view->resize.link);
 	wl_list_remove(&view->fullscreen.link);
@@ -1089,24 +1239,10 @@ static void x11_request_fullscreen(struct wl_listener *listener, void *data) {
 static void new_x11_surface(struct wl_listener *listener, void *data) {
 	struct server *server = wl_container_of(listener, server, new_x11_surface);
 	struct wlr_xwayland_surface *x11 = data;
-	struct view *view;
-	if (x11->override_redirect) {
-		view = calloc(1, sizeof(*view));
-		if (!view) return;
-		view->server = server;
-		wl_list_init(&view->link);
-		view->tree = wlr_scene_tree_create(server->x11_popups);
-		if (!view->tree) {
-			free(view);
-			return;
-		}
-		view->tree->node.data = view;
-		wlr_scene_node_set_enabled(&view->tree->node, false);
-	} else {
-		view = create_view(server);
-		if (!view) return;
-	}
+	struct view *view = create_view(server);
+	if (!view) return;
 	view->x11 = x11;
+	x11_update_management(view);
 	x11->data = view;
 	LISTEN(&x11->events.associate, view->associate, x11_associate);
 	LISTEN(&x11->events.dissociate, view->dissociate, x11_dissociate);
@@ -1114,6 +1250,7 @@ static void new_x11_surface(struct wl_listener *listener, void *data) {
 	LISTEN(&x11->events.request_configure, view->request_configure, x11_request_configure);
 	LISTEN(&x11->events.request_activate, view->request_activate, x11_request_activate);
 	LISTEN(&x11->events.set_geometry, view->set_geometry, x11_set_geometry);
+	LISTEN(&x11->events.set_override_redirect, view->set_override_redirect, x11_set_override_redirect);
 	LISTEN(&x11->events.request_move, view->move, x11_request_move);
 	LISTEN(&x11->events.request_resize, view->resize, x11_request_resize);
 	LISTEN(&x11->events.request_maximize, view->maximize, x11_request_maximize);
@@ -1146,14 +1283,38 @@ struct popup {
 	struct wlr_xdg_popup *xdg;
 	struct view *view;
 	struct layer_surface *layer;
-	struct wl_listener commit, destroy;
+	struct wlr_scene_tree *tree;
+	struct wl_listener commit, destroy, map, unmap, tree_destroy;
 };
+
+static struct output *popup_output(struct popup *popup) {
+	return popup->view ? popup->view->output : popup->layer->output;
+}
+
+static void popup_map(struct wl_listener *listener, void *data) {
+	(void)data;
+	struct popup *popup = wl_container_of(listener, popup, map);
+	if (popup->tree) fade_scene_in(popup_output(popup), &popup->tree->node);
+}
+
+static void popup_unmap(struct wl_listener *listener, void *data) {
+	(void)data;
+	struct popup *popup = wl_container_of(listener, popup, unmap);
+	if (popup->tree) fade_scene_out(popup_output(popup), &popup->tree->node, &popup->tree->node);
+}
+
+static void popup_tree_destroy(struct wl_listener *listener, void *data) {
+	(void)data;
+	struct popup *popup = wl_container_of(listener, popup, tree_destroy);
+	wl_list_remove(&popup->tree_destroy.link);
+	popup->tree = NULL;
+}
 
 static void popup_commit(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct popup *popup = wl_container_of(listener, popup, commit);
 	if (!popup->xdg->base->initial_commit) return;
-	struct output *output = popup->view ? popup->view->output : popup->layer->output;
+	struct output *output = popup_output(popup);
 	if (output) {
 		struct wlr_scene_tree *origin = popup->view ? popup->view->tree : popup->layer->scene->tree;
 		struct wlr_box box = output_box(output);
@@ -1172,6 +1333,9 @@ static void popup_destroy(struct wl_listener *listener, void *data) {
 	popup->xdg->base->data = NULL;
 	wl_list_remove(&popup->commit.link);
 	wl_list_remove(&popup->destroy.link);
+	wl_list_remove(&popup->map.link);
+	wl_list_remove(&popup->unmap.link);
+	if (popup->tree) wl_list_remove(&popup->tree_destroy.link);
 	free(popup);
 }
 
@@ -1185,12 +1349,17 @@ void create_popup(struct wlr_xdg_popup *xdg, struct wlr_scene_tree *parent,
 	popup->xdg = xdg;
 	popup->view = view;
 	popup->layer = layer;
-	xdg->base->data = wlr_scene_xdg_surface_create(parent, xdg->base);
-	if (!xdg->base->data) {
+	LISTEN(&xdg->base->surface->events.unmap, popup->unmap, popup_unmap);
+	popup->tree = wlr_scene_xdg_surface_create(parent, xdg->base);
+	xdg->base->data = popup->tree;
+	if (!popup->tree) {
+		wl_list_remove(&popup->unmap.link);
 		free(popup);
 		wl_resource_post_no_memory(xdg->resource);
 		return;
 	}
+	LISTEN(&xdg->base->surface->events.map, popup->map, popup_map);
+	LISTEN(&popup->tree->node.events.destroy, popup->tree_destroy, popup_tree_destroy);
 	LISTEN(&xdg->base->surface->events.commit, popup->commit, popup_commit);
 	LISTEN(&xdg->events.destroy, popup->destroy, popup_destroy);
 }

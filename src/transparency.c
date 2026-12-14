@@ -1,4 +1,5 @@
 #include "vile.h"
+#include <wlr/types/wlr_output.h>
 
 #include <errno.h>
 #include <stdio.h>
@@ -110,6 +111,12 @@ void toggle_app_transparency(struct view *view) {
 	}
 	struct server *server = view->server;
 	struct transparent_app *app = find_app(server, id);
+	double now = monotime();
+	struct view *other;
+	wl_list_for_each(other, &server->views, link) {
+		if (other->mapped && view_app_id(other) && !strcmp(view_app_id(other), id))
+			other->opacity_from = animated_view_opacity(other, now);
+	}
 	if (app) {
 		wl_list_remove(&app->link);
 		free(app);
@@ -120,11 +127,12 @@ void toggle_app_transparency(struct view *view) {
 	if (!save_apps(server)) {
 		wlr_log(WLR_INFO, "Transparency for %s changed for this session only", id);
 	}
-	struct view *other;
 	wl_list_for_each(other, &server->views, link) {
 		if (other->mapped && other->output && view_app_id(other) && !strcmp(view_app_id(other), id)) {
+			other->opacity_started = server->config.animations ? now : 0;
 			refresh_view_opacity(other);
 			effects_damage_view(other);
+			wlr_output_schedule_frame(other->output->wlr);
 		}
 	}
 }

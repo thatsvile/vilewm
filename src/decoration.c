@@ -45,21 +45,33 @@ int decoration_border(const struct config *cfg) {
 	return cfg->decorations == DECORATION_NONE ? 0 : cfg->border;
 }
 
+static enum decoration_mode view_decoration_mode(const struct view *view) {
+	return view->rule.has_decorations ? view->rule.decorations : view->server->config.decorations;
+}
+
 int titlebar_height(const struct view *view) {
-	const struct config *cfg = &view->server->config;
-	return cfg->decorations == DECORATION_VILEWM && !view->fullscreened && view->titlebar ?
-		cfg->title_height : 0;
+	enum decoration_mode mode = view_decoration_mode(view);
+	bool show = mode == DECORATION_VILEWM || (mode == DECORATION_AUTO && view->negotiated_titlebar);
+	return show && !view->fullscreened && view->titlebar ? view->server->config.title_height : 0;
 }
 
 static int title_button_width(int width, int height) {
 	return fmin(height, width / 2);
 }
 
-static void draw_title_buttons(cairo_t *cr, int width, int height, bool maximized) {
-	int button = title_button_width(width, height);
+static int title_corner_padding(const struct config *cfg, int width, int height) {
+	if (!cfg->corner_radius) return 0;
+	int radius = fmin(cfg->corner_radius + decoration_border(cfg), fmin(height, width / 2));
+	/* Short title bars need extra clearance around the button strokes. */
+	int padding = fmax((radius + 2) / 3, radius - height / 2 + 4);
+	/* Leave room for both controls when the window is squeezed. */
+	return fmin(padding, fmax(0, (width - 6) / 2));
+}
+
+static void draw_title_buttons(cairo_t *cr, int right, int button, int height, bool maximized) {
 	double radius = fmin(5, (button - 2) / 2.0);
 	if (radius <= 0) return;
-	double cx = width - button / 2.0, cy = height / 2.0;
+	double cx = right - button / 2.0, cy = height / 2.0;
 	cairo_set_line_width(cr, 1.25);
 	cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
 	cairo_move_to(cr, cx - radius, cy - radius);
@@ -79,15 +91,22 @@ static void draw_title_buttons(cairo_t *cr, int width, int height, bool maximize
 	cairo_stroke(cr);
 }
 
-enum title_button titlebar_button_at(const struct view *view, double x, double y) {
+bool titlebar_contains(const struct view *view, double x, double y) {
 	const struct wlr_scene_buffer *bar = view->titlebar;
-	if (!bar || !bar->node.enabled) return TITLE_BUTTON_NONE;
+	if (!bar || !bar->node.enabled || !view->tree->node.enabled) return false;
 	int bar_x = view->tree->node.x + bar->node.x;
 	int bar_y = view->tree->node.y + bar->node.y;
-	if (x < bar_x || x >= bar_x + bar->dst_width || y < bar_y || y >= bar_y + bar->dst_height)
-		return TITLE_BUTTON_NONE;
-	int right = view->tree->node.x - decoration_border(&view->server->config) + view->title_width;
-	int button = title_button_width(view->title_width, view->title_height);
+	return x >= bar_x && x < bar_x + bar->dst_width &&
+		y >= bar_y && y < bar_y + bar->dst_height;
+}
+
+enum title_button titlebar_button_at(const struct view *view, double x, double y) {
+	if (!titlebar_contains(view, x, y)) return TITLE_BUTTON_NONE;
+	const struct config *cfg = &view->server->config;
+	int inset = title_corner_padding(cfg, view->title_width, view->title_height);
+	int right = view->tree->node.x - decoration_border(cfg) + view->title_width - inset;
+	int button = title_button_width(view->title_width - 2 * inset, view->title_height);
+	if (x >= right || button <= 2) return TITLE_BUTTON_NONE;
 	if (x >= right - button) return TITLE_BUTTON_CLOSE;
 	if (x >= right - 2 * button) return TITLE_BUTTON_MAXIMIZE;
 	return TITLE_BUTTON_NONE;
@@ -100,17 +119,21 @@ static struct title_buffer *render_title(struct view *view, int width, int heigh
 	if (!buffer) return NULL;
 	buffer->image = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, pixel_width, pixel_height);
 	cairo_t *cr = cairo_create(buffer->image);
-	bool focused = view->server->focused == view;
-	const float *background = focused ? cfg->active : cfg->inactive;
-	const float *text = focused ? cfg->title_focused_text : cfg->title_unfocused_text;
+	float background[4], text[3];
+	outline_color(cfg, view->focus_highlight, background);
+	for (int i = 0; i < 3; i++)
+		text[i] = cfg->title_unfocused_text[i] +
+			(cfg->title_focused_text[i] - cfg->title_unfocused_text[i]) * view->focus_highlight;
 	cairo_scale(cr, (double)pixel_width / width, (double)pixel_height / height);
 	cairo_set_source_rgb(cr, background[0], background[1], background[2]);
 	cairo_paint(cr);
 
 	cairo_set_source_rgb(cr, text[0], text[1], text[2]);
-	draw_title_buttons(cr, width, height, view->maximized);
-	int padding = cfg->title_padding + decoration_border(cfg);
-	int text_width = width - 2 * padding - 2 * title_button_width(width, height);
+	int inset = title_corner_padding(cfg, width, height);
+	int button = title_button_width(width - 2 * inset, height);
+	draw_title_buttons(cr, width - inset, button, height, view->maximized);
+	int padding = cfg->title_padding + decoration_border(cfg) + inset;
+	int text_width = width - 2 * padding - 2 * button;
 	if (text_width > 0) {
 		const char *title = view_title(view);
 		if (!title || !*title) title = view_app_id(view);
@@ -153,6 +176,14 @@ void titlebar_invalidate(struct view *view) {
 void titlebar_update(struct view *view, const struct wlr_box *bounds) {
 	if (!view->titlebar) return;
 	int height = titlebar_height(view);
+	bool show = height > 0;
+	if (show != view->title_mode_visible) {
+		if (!show && view->titlebar->node.enabled && !view->fullscreened)
+			fade_view_out(view, &view->titlebar->node, NULL);
+		view->title_fade_started = show && view->alpha >= 1 && view->server->config.animations ?
+			monotime() : 0;
+		view->title_mode_visible = show;
+	}
 	if (!height || view->geometry.width <= 0) {
 		wlr_scene_node_set_enabled(&view->titlebar->node, false);
 		return;
@@ -194,49 +225,66 @@ void titlebar_update(struct view *view, const struct wlr_box *bounds) {
 	wlr_scene_buffer_set_source_box(view->titlebar, &source);
 	wlr_scene_buffer_set_dest_size(view->titlebar, visible.width, visible.height);
 	wlr_scene_node_set_position(&view->titlebar->node, visible.x - x, visible.y - y);
+	double fade = 1;
+	if (view->title_fade_started) {
+		fade = animation_progress(&view->server->config, monotime() - view->title_fade_started, .16);
+		if (fade == 1) view->title_fade_started = 0;
+	}
+	wlr_scene_buffer_set_opacity(view->titlebar, view->alpha * fade);
 	wlr_scene_node_set_enabled(&view->titlebar->node, true);
 }
 
 struct decoration_client {
 	struct server *server;
 	struct wlr_xdg_toplevel_decoration_v1 *decoration;
-	struct wl_list link;
-	struct wl_listener request_mode, commit, destroy;
+	struct wl_listener request_mode, destroy;
 };
 
-static void apply_mode(struct decoration_client *client) {
-	enum wlr_xdg_toplevel_decoration_v1_mode mode =
-		client->server->config.decorations == DECORATION_APPLICATION ?
-		WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE : WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE;
-	struct wlr_xdg_surface *surface = client->decoration->toplevel->base;
-	if (surface->initialized && (surface->initial_commit || client->decoration->scheduled_mode != mode))
-		wlr_xdg_toplevel_decoration_v1_set_mode(client->decoration, mode);
+static struct view *decoration_view(const struct decoration_client *client) {
+	struct view *view;
+	wl_list_for_each(view, &client->server->views, link) {
+		if (view->xdg == client->decoration->toplevel) return view;
+	}
+	return NULL;
 }
 
-void refresh_decoration_modes(struct server *server) {
-	struct decoration_client *client;
-	wl_list_for_each(client, &server->decorations, link) apply_mode(client);
+void refresh_view_decoration(struct view *view) {
+	struct wlr_xdg_toplevel_decoration_v1 *decoration = view->decoration;
+	if (!decoration || !view->xdg->base->initialized) return;
+
+	enum decoration_mode policy = view_decoration_mode(view);
+	bool client_side = policy == DECORATION_APPLICATION ||
+		(policy == DECORATION_AUTO &&
+		 decoration->requested_mode == WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+	enum wlr_xdg_toplevel_decoration_v1_mode mode = client_side ?
+		WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE : WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE;
+	if (view->xdg->base->initial_commit || decoration->scheduled_mode != mode)
+		wlr_xdg_toplevel_decoration_v1_set_mode(decoration, mode);
+}
+
+void sync_view_decoration(struct view *view) {
+	if (view->decoration)
+		set_negotiated_titlebar(view,
+			view->decoration->current.mode == WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
 }
 
 static void request_mode(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct decoration_client *client = wl_container_of(listener, client, request_mode);
-	apply_mode(client);
-}
-
-static void decoration_commit(struct wl_listener *listener, void *data) {
-	(void)data;
-	struct decoration_client *client = wl_container_of(listener, client, commit);
-	if (client->decoration->toplevel->base->initial_commit) apply_mode(client);
+	struct view *view = decoration_view(client);
+	if (view) refresh_view_decoration(view);
 }
 
 static void destroy_decoration(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct decoration_client *client = wl_container_of(listener, client, destroy);
+	struct view *view = decoration_view(client);
+	if (view) {
+		view->decoration = NULL;
+		set_negotiated_titlebar(view, false);
+	}
 	wl_list_remove(&client->request_mode.link);
-	wl_list_remove(&client->commit.link);
 	wl_list_remove(&client->destroy.link);
-	wl_list_remove(&client->link);
 	free(client);
 }
 
@@ -250,11 +298,13 @@ static void new_decoration(struct wl_listener *listener, void *data) {
 	}
 	client->server = server;
 	client->decoration = decoration;
-	wl_list_insert(&server->decorations, &client->link);
 	LISTEN(&decoration->events.request_mode, client->request_mode, request_mode);
-	LISTEN(&decoration->toplevel->base->surface->events.commit, client->commit, decoration_commit);
 	LISTEN(&decoration->events.destroy, client->destroy, destroy_decoration);
-	apply_mode(client);
+	struct view *view = decoration_view(client);
+	if (view) {
+		view->decoration = decoration;
+		refresh_view_decoration(view);
+	}
 }
 
 bool setup_decorations(struct server *server) {

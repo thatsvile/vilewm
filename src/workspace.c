@@ -99,9 +99,13 @@ bool workspace_activate(struct output *output, struct workspace *to, struct view
 		return true;
 	}
 	struct view *view;
-	wl_list_for_each(view, &server->views, link) {
+	struct wlr_scene_node *node;
+	wl_list_for_each(node, &server->windows->children, link) {
+		view = node->data;
 		if (view_on_workspace(view, output)) {
 			effects_damage_view(view);
+			if (view->tree->node.enabled)
+				fade_view_out(view, &view->tree->node, NULL);
 			wlr_scene_node_set_enabled(&view->tree->node, false);
 		}
 	}
@@ -126,12 +130,12 @@ bool workspace_activate(struct output *output, struct workspace *to, struct view
 	wl_list_for_each(view, &server->views, link) {
 		if (view_on_workspace(view, output)) {
 			view->positioned = false;
+			fade_view_in(view);
 		}
 	}
 	layout_output(output);
 	struct view *focus = moving ? moving : to->focused;
 	if (!focus) {
-		struct wlr_scene_node *node;
 		wl_list_for_each_reverse(node, &server->windows->children, link) {
 			struct view *candidate = node->data;
 			if (view_on_workspace(candidate, output)) {

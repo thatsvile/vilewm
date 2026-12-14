@@ -41,7 +41,10 @@ void sync_keyboard_focus(struct server *server) {
 		wlr_xwayland_surface_try_from_wlr_surface(surface) : NULL;
 	if (old_x11) wlr_xwayland_surface_activate(old_x11, false);
 	if (new_x11) {
-		wlr_xwayland_surface_activate(new_x11, true);
+		if (wlr_xwayland_surface_icccm_input_model(new_x11) == WLR_ICCCM_INPUT_MODEL_GLOBAL)
+			wlr_xwayland_surface_offer_focus(new_x11);
+		else
+			wlr_xwayland_surface_activate(new_x11, true);
 		wlr_xwayland_surface_restack(new_x11, NULL, XCB_STACK_MODE_ABOVE);
 	}
 	if (!surface) {
@@ -106,7 +109,10 @@ void update_layer_visibility(struct output *output, bool fullscreen) {
 		bool visible = layer->mapped &&
 			(!fullscreen || layer->wlr->current.layer != ZWLR_LAYER_SHELL_V1_LAYER_TOP);
 		if (visible == layer->tree->node.enabled) continue;
+		if (!visible)
+			fade_scene_out(output, &layer->tree->node, &layer->scene->tree->node);
 		wlr_scene_node_set_enabled(&layer->tree->node, visible);
+		if (visible) fade_scene_in(output, &layer->tree->node);
 		changed = true;
 	}
 	if (!changed) return;
@@ -226,7 +232,11 @@ static void new_layer(struct wl_listener *listener, void *data) {
 	layer->wlr = wlr;
 	refresh_layer_rule(layer);
 	layer->tree = wlr_scene_tree_create(server->layers[wlr->pending.layer]);
-	if (layer->tree) layer->scene = wlr_scene_layer_surface_v1_create(layer->tree, wlr);
+	if (layer->tree) {
+		LISTEN(&wlr->surface->events.unmap, layer->unmap, layer_unmap);
+		layer->scene = wlr_scene_layer_surface_v1_create(layer->tree, wlr);
+		if (!layer->scene) wl_list_remove(&layer->unmap.link);
+	}
 	if (!layer->scene) {
 		if (layer->tree) wlr_scene_node_destroy(&layer->tree->node);
 		free(layer);
@@ -238,7 +248,6 @@ static void new_layer(struct wl_listener *listener, void *data) {
 	wl_list_insert(server->layer_surfaces.prev, &layer->link);
 	LISTEN(&wlr->surface->events.commit, layer->commit, layer_commit);
 	LISTEN(&wlr->surface->events.map, layer->map, layer_map);
-	LISTEN(&wlr->surface->events.unmap, layer->unmap, layer_unmap);
 	LISTEN(&wlr->events.destroy, layer->destroy, layer_destroy);
 	LISTEN(&wlr->events.new_popup, layer->popup, layer_popup);
 }

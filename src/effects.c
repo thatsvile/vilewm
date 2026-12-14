@@ -34,10 +34,11 @@ static const char vertex_source[] =
 	"}\n";
 
 #define SHAPE \
-	"precision highp float; varying vec2 pixel; uniform vec4 mask; uniform float radius; uniform vec2 motion;\n" \
+	"precision highp float; varying vec2 pixel; uniform vec4 mask; uniform vec2 radius; uniform vec2 motion;\n" \
 	"float distanceToEdge(vec2 p) {\n" \
-	"  vec2 halfSize = mask.zw * .5; float r = min(radius, min(halfSize.x, halfSize.y));\n" \
-	"  vec2 q = abs(p - mask.xy - motion - halfSize) - halfSize + r;\n" \
+	"  vec2 halfSize = mask.zw * .5; vec2 center = p - mask.xy - motion - halfSize;\n" \
+	"  float r = min(center.y < 0. ? radius.x : radius.y, min(halfSize.x, halfSize.y));\n" \
+	"  vec2 q = abs(center) - halfSize + r;\n" \
 	"  return length(max(q, 0.)) + min(max(q.x, q.y), 0.) - r;\n" \
 	"}\n" \
 	"float coverage(float d) { return clamp(.5 - d, 0., 1.); }\n"
@@ -62,8 +63,8 @@ static const char decoration_source[] = SHAPE
 	"    gl_FragColor = vec4(0., 0., 0., max(0., a)); return;\n"
 	"  }\n"
 	"  vec2 uv = pixel/frame;\n"
-	"  if (params.x > 6.5) { vec4 sample = texture2D(tex, uv); float a = coverage(distanceToEdge(pixel)); gl_FragColor = sample * a; return; }\n"
-	"  if (params.x > 5.5) { gl_FragColor = vec4(color.rgb * color.a, color.a); return; }\n"
+	"  if (params.x > 6.5) { vec4 sample = texture2D(tex, uv); float a = coverage(distanceToEdge(pixel)) * params.y; gl_FragColor = sample * a; return; }\n"
+	"  if (params.x > 5.5) { gl_FragColor = color; return; }\n"
 	"  if (params.x > 3.5) {\n"
 	"    vec2 d = (params.x < 4.5 ? vec2(params.w, 0.) : vec2(0., params.w)) / frame;\n"
 	"    gl_FragColor = texture2D(tex, uv) * .4\n"
@@ -246,9 +247,9 @@ static struct wlr_box pixels(struct output *output, int x, int y, int w, int h) 
 		lround((y - oy + h) * scale) - top};
 }
 
-static struct wlr_box view_box(struct output *output, struct view *view) {
-	return pixels(output, view->tree->node.x, view->tree->node.y,
-		view->geometry.width, view->geometry.height);
+static struct wlr_box view_box(struct output *output, struct view *view, int title, int border) {
+	return pixels(output, view->tree->node.x - border, view->tree->node.y - title - border,
+		view->geometry.width + 2 * border, view->geometry.height + title + 2 * border);
 }
 
 static struct wlr_box outset(struct wlr_box box, int amount) {
@@ -259,7 +260,8 @@ static struct wlr_box outset(struct wlr_box box, int amount) {
 static struct wlr_box glass_bounds(struct output *output, struct view *view) {
 	float scale = output->wlr->scale;
 	/* Outline width, maximum subpixel displacement, and coverage fringe. */
-	return outset(view_box(output, view), ceil(decoration_border(&output->server->config) * scale) + ceil(.5 * scale) + 2);
+	return outset(view_box(output, view, titlebar_height(view), 0),
+		ceil(decoration_border(&view->server->config) * scale) + ceil(.5 * scale) + 2);
 }
 
 static int blur_radius(struct output *output) {
@@ -267,23 +269,27 @@ static int blur_radius(struct output *output) {
 	return cfg->passes * (ceil(2 * cfg->offset * output->wlr->scale) + 1);
 }
 
-void effects_damage_view(struct view *view) {
-	if (!view->server->effects || !view->output || !view->mapped ||
-			!view->tree->node.enabled || view->output->gpu.failed) {
-		return;
-	}
-	struct output *output = view->output;
-	struct wlr_box box = view_box(output, view);
+static void damage_view_on_output(struct output *output, struct view *view) {
+	if (output->gpu.failed || !output->wlr->enabled) return;
+	struct wlr_box box = view_box(output, view, titlebar_height(view), 0);
 	struct wlr_box screen = {0, 0, output->wlr->width, output->wlr->height};
 	box = outset(box, ceil(fmax(SHADOW, decoration_border(&view->server->config)) * output->wlr->scale) + 2);
-	int title = ceil(titlebar_height(view) * output->wlr->scale);
-	box.y -= title;
-	box.height += title;
 	struct wlr_box clipped;
 	if (wlr_box_intersection(&clipped, &box, &screen)) {
 		wlr_damage_ring_add_box(&output->scene->damage_ring, &clipped);
 		wlr_output_schedule_frame(output->wlr);
 	}
+}
+
+void effects_damage_view(struct view *view) {
+	if (!view->server->effects || !view->output || !view->mapped || !view->tree->node.enabled) return;
+	if (!view_is_moving(view)) {
+		damage_view_on_output(view->output, view);
+		return;
+	}
+	struct output *output;
+	wl_list_for_each(output, &view->server->outputs, link)
+		damage_view_on_output(output, view);
 }
 
 void effects_damage_outline(struct view *view) {
@@ -294,10 +300,11 @@ void effects_damage_outline(struct view *view) {
 	}
 	struct wlr_box box = glass_bounds(output, view);
 	int fringe = ceil((4 + output->server->config.corner_radius + decoration_border(&output->server->config)) * output->wlr->scale) + 2;
+	int top = fmin(fringe + ceil(titlebar_height(view) * output->wlr->scale), box.height);
 	int horizontal = fmin(fringe, box.height);
 	int vertical = fmin(fringe, box.width);
 	struct wlr_box edges[] = {
-		{box.x, box.y, box.width, horizontal},
+		{box.x, box.y, box.width, top},
 		{box.x, box.y + box.height - horizontal, box.width, horizontal},
 		{box.x, box.y, vertical, box.height},
 		{box.x + box.width - vertical, box.y, vertical, box.height},
@@ -313,7 +320,7 @@ void effects_damage_outline(struct view *view) {
 }
 
 static bool glass_view(struct output *output, struct view *view) {
-	return view->output == output && view->mapped && view->tree->node.enabled &&
+	return (view->output == output || view_is_moving(view)) && view->mapped && view->tree->node.enabled &&
 		!view->fullscreened && !wlr_box_empty(&view->geometry);
 }
 
@@ -390,7 +397,7 @@ static void scissor(const pixman_box32_t *box) {
 }
 
 static void draw(const struct gpu_output *gpu, const struct program *p, const struct wlr_box *rect,
-		const struct wlr_box *mask, float radius, const float params[4],
+		const struct wlr_box *mask, float top_radius, float bottom_radius, const float params[4],
 		const float *color, const GLfloat *uv, const float *motion, const pixman_region32_t *damage) {
 	int outset_px = motion ? ceilf(fmaxf(fabsf(motion[0]), fabsf(motion[1]))) : 0;
 	struct wlr_box bounds = outset(*rect, outset_px);
@@ -405,7 +412,7 @@ static void draw(const struct gpu_output *gpu, const struct program *p, const st
 		glUniform2f(p->frame, gpu->width, gpu->height);
 		glUniform4f(p->rect, rect->x, rect->y, rect->width, rect->height);
 		glUniform4f(p->mask, mask->x, mask->y, mask->width, mask->height);
-		glUniform1f(p->radius, radius);
+		glUniform2f(p->radius, top_radius, bottom_radius);
 		glUniform2f(p->motion, motion ? motion[0] : 0, motion ? motion[1] : 0);
 		glUniform4fv(p->params, 1, params);
 		if (color) {
@@ -433,8 +440,8 @@ struct layer {
 	struct output *output;
 	struct view *view;
 	const pixman_region32_t *work;
-	struct wlr_box mask;
-	const float *motion;
+	struct view_clips clips;
+	bool retained;
 };
 
 static void surface_buffer(struct wlr_scene_buffer *buffer, int x, int y, void *data) {
@@ -443,8 +450,9 @@ static void surface_buffer(struct wlr_scene_buffer *buffer, int x, int y, void *
 	struct view *view = layer->view;
 	bool body = scene && view &&
 		wlr_surface_get_root_surface(scene->surface) == view_surface(view);
+	bool title = view && buffer == view->titlebar;
 	struct wlr_texture *texture = scene ? wlr_surface_get_texture(scene->surface) :
-		view && buffer == view->titlebar ? view->title_texture : NULL;
+		title ? view->title_texture : layer->retained ? retained_buffer_texture(buffer) : NULL;
 	if (!texture || !wlr_texture_is_gles2(texture)) {
 		return;
 	}
@@ -455,9 +463,15 @@ static void surface_buffer(struct wlr_scene_buffer *buffer, int x, int y, void *
 		return;
 	}
 	int w = buffer->dst_width, h = buffer->dst_height;
-	if (scene && (w <= 0 || h <= 0)) {
-		w = scene->surface->current.width;
-		h = scene->surface->current.height;
+	if (w <= 0 || h <= 0) {
+		bool rotated = (buffer->transform & 1) != 0;
+		if (scene) {
+			w = scene->surface->current.width;
+			h = scene->surface->current.height;
+		} else {
+			w = rotated ? texture->height : texture->width;
+			h = rotated ? texture->width : texture->height;
+		}
 	}
 	struct wlr_box rect = pixels(layer->output, x, y, w, h);
 	if (wlr_box_empty(&rect)) {
@@ -479,9 +493,12 @@ static void surface_buffer(struct wlr_scene_buffer *buffer, int x, int y, void *
 		uv[i] = (src.x + src.width * corners[buffer->transform][i]) / texture->width;
 		uv[i + 1] = (src.y + src.height * corners[buffer->transform][i + 1]) / texture->height;
 	}
-	bool mask = body && !layer->view->fullscreened;
-	float alpha = mask ? view_opacity(layer->view) * layer->view->alpha : 1;
-	const float params[4] = {mask, alpha, !attrs.has_alpha, 0};
+	const struct surface_clip *clip = NULL;
+	const float *motion = layer->clips.motion;
+	if (layer->retained) clip = retained_buffer_clip(buffer, &motion);
+	else if (title) clip = &layer->clips.title;
+	else if (body && !view->fullscreened) clip = &layer->clips.body;
+	const float params[4] = {clip != NULL, buffer->opacity, !attrs.has_alpha, 0};
 	/* An unscaled, pixel-aligned client needs no interpolation. Keep
 	 * linear filtering for viewport crops and scaled surfaces. */
 	bool rotated = (buffer->transform & 1) != 0;
@@ -494,8 +511,9 @@ static void surface_buffer(struct wlr_scene_buffer *buffer, int x, int y, void *
 	glTexParameteri(attrs.target, GL_TEXTURE_MAG_FILTER, filter);
 	glTexParameteri(attrs.target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 	glTexParameteri(attrs.target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-	draw(&layer->output->gpu, p, &rect, &layer->mask,
-		mask ? layer->output->server->config.corner_radius * layer->output->wlr->scale : 0, params, NULL, uv, layer->motion, layer->work);
+	draw(&layer->output->gpu, p, &rect, clip ? &clip->box : &rect,
+		clip ? clip->top_radius : 0, clip ? clip->bottom_radius : 0,
+		params, NULL, uv, motion, layer->work);
 	glBindTexture(attrs.target, 0);
 }
 
@@ -529,7 +547,7 @@ static void blur_snapshot(struct output *output, const pixman_region32_t *region
 			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, destination, 0);
 			glBindTexture(GL_TEXTURE_2D, source);
 			const float params[4] = {4 + axis, 0, 0, cfg->offset * output->wlr->scale};
-			draw(gpu, &decoration, &screen, &screen, 0, params, NULL, NULL, NULL, region);
+			draw(gpu, &decoration, &screen, &screen, 0, 0, params, NULL, NULL, NULL, region);
 		}
 	}
 	glBindFramebuffer(GL_FRAMEBUFFER, gpu->fbo);
@@ -565,51 +583,82 @@ static void paint_layers(struct output *output, int z, const pixman_region32_t *
 		struct wlr_box box = layer_bounds(output, surface);
 		if (surface->blur && output->server->config.passes && !wlr_box_empty(&box)) {
 			sample_backdrop(output, &box, work, true);
-			const float params[4] = {7, 0, 0, 0};
+			const float params[4] = {7, scene_fade_alpha(output, node, monotime()), 0, 0};
+			float radius = surface->corner_radius * output->wlr->scale;
 			draw(&output->gpu, &decoration, &box, &box,
-				surface->corner_radius * output->wlr->scale, params, NULL, NULL, NULL, work);
+				radius, radius, params, NULL, NULL, NULL, work);
 		}
 		struct layer layer = {.output = output, .work = work};
 		wlr_scene_node_for_each_buffer(node, surface_buffer, &layer);
 	}
+	struct layer retained = {.output = output, .work = work, .retained = true};
+	for_each_retained_buffer(output, output->server->layer_transitions[z], surface_buffer, &retained);
+}
+
+struct view_clips effects_view_clips(struct output *output, struct view *view, int title) {
+	const struct config *cfg = &output->server->config;
+	float scale = output->wlr->scale;
+	int width = decoration_border(cfg);
+	struct wlr_box body = view_box(output, view, 0, 0);
+	struct wlr_box border = title ? view_box(output, view, title, width) :
+		outset(body, ceil(width * scale));
+	float radius = cfg->corner_radius * scale;
+	float border_radius = cfg->corner_radius ? (cfg->corner_radius + width) * scale : 0;
+	bool scrolls = !view->is_floating && !view->fullscreened && !view->maximized;
+	return (struct view_clips){
+		.body = {body, title ? 0 : radius, radius},
+		.title = {border, title ? fminf(border_radius, body.y - border.y) : border_radius, 0},
+		.motion = {
+			round((view->x - (scrolls ? view->output->scroll : 0) - output->scene->x) * scale) -
+				round((view->tree->node.x - output->scene->x) * scale),
+			round((view->y - output->scene->y) * scale) -
+				round((view->tree->node.y - output->scene->y) * scale),
+		},
+	};
 }
 
 static void paint_view(struct output *output, struct view *view, const pixman_region32_t *work) {
 	struct gpu_output *gpu = &output->gpu;
-	struct wlr_box mask = view_box(output, view);
+	const struct config *cfg = &output->server->config;
 	float scale = output->wlr->scale;
-	bool scrolls = !view->is_floating && !view->fullscreened && !view->maximized;
-	float motion[2] = {
-		round((view->x - (scrolls ? output->scroll : 0) - output->scene->x) * scale) -
-			round((view->tree->node.x - output->scene->x) * scale),
-		round((view->y - output->scene->y) * scale) -
-			round((view->tree->node.y - output->scene->y) * scale),
-	};
+	int title = titlebar_height(view);
+	int width = decoration_border(cfg);
+	struct view_clips clips = effects_view_clips(output, view, title);
+	struct wlr_box body = clips.body.box;
+	struct wlr_box frame = title ? view_box(output, view, title, 0) : body;
+	struct wlr_box border = clips.title.box;
+	float radius = clips.body.bottom_radius;
+	float border_radius = cfg->corner_radius ? (cfg->corner_radius + width) * scale : 0;
+	const float *motion = clips.motion;
 	if (glass_view(output, view)) {
-		int width = decoration_border(&output->server->config);
-		int radius = output->server->config.corner_radius;
-		struct wlr_box border = outset(mask, ceil(width * scale));
-		struct wlr_box shadow = outset(mask, ceil(SHADOW * scale));
+		struct wlr_box shadow = outset(frame, ceil(SHADOW * scale));
 		struct wlr_box coverage = glass_bounds(output, view);
 		sample_backdrop(output, &coverage, work, view->rule.blur >= 0);
 
 		const float darkness[4] = {0, 0, 0, .57f * view->alpha};
 		const float shadow_params[4] = {1, 0, 0, scale};
-		if (output->server->config.shadows)
-			draw(gpu, &decoration, &shadow, &mask, radius * scale,
+		if (cfg->shadows)
+			draw(gpu, &decoration, &shadow, &frame,
+				title ? fminf(radius, body.y - frame.y) : radius, fminf(radius, body.height * .5f),
 				shadow_params, darkness, NULL, motion, work);
 		float color[4];
-		bool titlebar = titlebar_height(view) > 0;
-		double focus = titlebar ? view == output->server->focused : view->focus_highlight;
-		outline_color(&output->server->config, focus, color);
+		outline_color(cfg, view->focus_highlight, color);
 		if (!width) color[3] = 0;
-		else if (titlebar) color[3] = 1;
+		else if (title) color[3] = 1;
 		const float glass_params[4] = {2, view->alpha, width * scale, scale};
 		struct wlr_box glass_quad = outset(border, 1);
-		draw(gpu, &decoration, &glass_quad, &border, (radius ? radius + width : 0) * scale,
+		if (title) {
+			/* The title texture fills the frame above the client. */
+			glass_quad.height -= body.y - glass_quad.y;
+			glass_quad.y = body.y;
+		}
+		float bottom_radius = fminf(border_radius, (border.height - (body.y - frame.y)) * .5f);
+		draw(gpu, &decoration, &glass_quad, &border, clips.title.top_radius, bottom_radius,
 			glass_params, color, NULL, motion, work);
 	}
-	struct layer layer = {.output = output, .view = view, .work = work, .mask = mask, .motion = motion};
+	struct layer layer = {
+		.output = output, .view = view, .work = work, .clips = clips,
+	};
 	wlr_scene_node_for_each_buffer(&view->tree->node, surface_buffer, &layer);
 }
 
@@ -628,7 +677,7 @@ static void paint_scene(struct output *output, const pixman_region32_t *work) {
 	const struct config *cfg = &output->server->config;
 	background_color(cfg, background);
 	const float params[4] = {cfg->has_background ? 6 : 0};
-	draw(gpu, &decoration, &screen, &screen, 0, params, background, NULL, NULL, work);
+	draw(gpu, &decoration, &screen, &screen, 0, 0, params, background, NULL, NULL, work);
 
 	glEnable(GL_BLEND);
 	glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
@@ -637,11 +686,13 @@ static void paint_scene(struct output *output, const pixman_region32_t *work) {
 	struct wlr_scene_node *node;
 	wl_list_for_each(node, &output->server->windows->children, link) {
 		struct view *view = node->data;
-		if (node->enabled && view->output == output) {
+		if (node->enabled && (view->output == output || view_is_moving(view))) {
 			paint_view(output, view, work);
 		}
 	}
 
+	struct layer retained = {.output = output, .work = work, .retained = true};
+	for_each_retained_buffer(output, output->server->transitions, surface_buffer, &retained);
 	struct layer popups = {.output = output, .work = work};
 	wlr_scene_node_for_each_buffer(&output->server->x11_popups->node, surface_buffer, &popups);
 
@@ -650,7 +701,7 @@ static void paint_scene(struct output *output, const pixman_region32_t *work) {
 		struct wlr_box marker = pixels(output, indicator->node.x, indicator->node.y,
 			indicator->width, indicator->height);
 		const float params[] = {6, 0, 0, 0};
-		draw(gpu, &decoration, &marker, &marker, 0, params, indicator->color, NULL, NULL, work);
+		draw(gpu, &decoration, &marker, &marker, 0, 0, params, indicator->color, NULL, NULL, work);
 	}
 
 	paint_layers(output, ZWLR_LAYER_SHELL_V1_LAYER_TOP, work);
@@ -670,7 +721,7 @@ static void copy_scene(struct gpu_output *gpu, GLuint target, GLuint texture,
 	glDisable(GL_BLEND);
 	glBindTexture(GL_TEXTURE_2D, texture);
 	const float copy[4] = {3, 0, 0, 0};
-	draw(gpu, &decoration, &screen, &screen, 0, copy, NULL, NULL, NULL, repaint);
+	draw(gpu, &decoration, &screen, &screen, 0, 0, copy, NULL, NULL, NULL, repaint);
 	glBindTexture(GL_TEXTURE_2D, 0);
 	glUseProgram(0);
 }

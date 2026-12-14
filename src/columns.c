@@ -102,8 +102,24 @@ void move_tile(struct view *view, int dx, int dy, bool join_single) {
 	}
 }
 
-bool column_last_row(struct view *view) {
-	return column_end(view, 1) == view && column_end(view, -1) != view;
+uint32_t prepare_column_resize(struct view *view, uint32_t edges) {
+	if (!(edges & (WLR_EDGE_TOP | WLR_EDGE_BOTTOM))) return edges;
+
+	struct view *first = column_end(view, -1), *last = column_end(view, 1);
+	if (first != last) {
+		if (view == first && (edges & WLR_EDGE_TOP))
+			edges = (edges & ~WLR_EDGE_TOP) | WLR_EDGE_BOTTOM;
+		else if (view == last && (edges & WLR_EDGE_BOTTOM))
+			edges = (edges & ~WLR_EDGE_BOTTOM) | WLR_EDGE_TOP;
+	}
+	struct view *row;
+	wl_list_for_each(row, &view->server->views, link) {
+		if (view_on_workspace(row, view->output) && view_is_tiled(row) && same_column(view, row))
+			row->grab_stack_height = row->target.height;
+		else
+			row->grab_stack_height = 0;
+	}
+	return edges;
 }
 
 bool column_is_centered(struct view *view) {
@@ -114,6 +130,39 @@ bool column_is_centered(struct view *view) {
 				!same_column(view, other)) return false;
 	}
 	return view->target.width < column_available_width(view);
+}
+
+static void resize_stack(struct view *view, struct view *first, struct view *last, int height) {
+	struct server *server = view->server;
+	bool dragging = server->grabbed == view && (server->grab_edges & (WLR_EDGE_TOP | WLR_EDGE_BOTTOM));
+	bool resize_top = dragging ? (server->grab_edges & WLR_EDGE_TOP) != 0 : view == last;
+	int direction = resize_top ? -1 : 1;
+	struct view *adjacent = neighbor(view, direction);
+	if (!adjacent || !same_column(view, adjacent)) return;
+
+	for (struct view *row = first;; row = neighbor(row, 1)) {
+		int start = dragging && row->grab_stack_height ? row->grab_stack_height : row->target.height;
+		row->stack_height = start + titlebar_height(row);
+		if (row == last) break;
+	}
+	int start = view->stack_height - titlebar_height(view);
+	int minimum = fmin(start, fmax(50, view_size_hints(view).min_height));
+	int delta = fmax(minimum, height) - start;
+	if (delta < 0) {
+		view->stack_height += delta;
+		adjacent->stack_height -= delta;
+		return;
+	}
+
+	/* Move the rows beyond the dragged edge, borrowing from the nearest first. */
+	for (struct view *row = adjacent; delta > 0 && row && same_column(view, row);
+			row = neighbor(row, direction)) {
+		int floor = fmax(50, view_size_hints(row).min_height) + titlebar_height(row);
+		int space = fmin(delta, fmax(0, row->stack_height - floor));
+		row->stack_height -= space;
+		view->stack_height += space;
+		delta -= space;
+	}
 }
 
 void resize_view(struct view *view, int width, int height) {
@@ -137,20 +186,8 @@ void resize_view(struct view *view, int width, int height) {
 				if (row == last) break;
 			}
 		}
-		if (height && first != last) {
-			struct view *adjacent = neighbor(view, view == last ? -1 : 1);
-			int pair = view->target.height + adjacent->target.height;
-			int min_height = fmax(50, view_size_hints(view).min_height);
-			int other_min = fmax(50, view_size_hints(adjacent).min_height);
-			if (pair >= min_height + other_min) {
-				for (struct view *row = first;; row = neighbor(row, 1)) {
-					row->stack_height = row->target.height;
-					if (row == last) break;
-				}
-				view->stack_height = fmin(pair - other_min, fmax(min_height, height));
-				adjacent->stack_height = pair - view->stack_height;
-			}
-		}
+		if (height && first != last)
+			resize_stack(view, first, last, height);
 	}
 	struct server *server = view->server;
 	server->animate_resize = !server->grabbed;
@@ -174,9 +211,19 @@ void cycle_column_width(struct view *view) {
 }
 
 void clear_tile_drop(struct server *server) {
+	server->drop_fade_started = 0;
 	if (server->drop_indicator) {
 		wlr_scene_node_set_enabled(&server->drop_indicator->node, false);
 	}
+}
+
+static struct wlr_box tile_frame(const struct view *view) {
+	int border = decoration_border(&view->server->config);
+	int title = titlebar_height(view);
+	return (struct wlr_box){
+		view->tree->node.x - border, view->tree->node.y - border - title,
+		view->geometry.width + 2 * border, view->geometry.height + 2 * border + title,
+	};
 }
 
 void update_tile_drop(struct view *view, bool commit) {
@@ -186,15 +233,20 @@ void update_tile_drop(struct view *view, bool commit) {
 		return;
 	}
 	double x = server->cursor->x, y = server->cursor->y;
+	struct wlr_box area = output_work_area(view->output);
+	if (!wlr_box_contains_point(&area, x, y)) {
+		clear_tile_drop(server);
+		return;
+	}
 	struct view *candidate, *target = NULL;
 	double best = HUGE_VAL;
 	wl_list_for_each(candidate, &server->views, link) {
 		if (candidate == view || !view_on_workspace(candidate, view->output) ||
 				!view_is_tiled(candidate) || !candidate->tree->node.enabled) continue;
-		double left = candidate->tree->node.x, top = candidate->tree->node.y;
-		double width = candidate->target.width, height = candidate->target.height;
-		double distance = hypot(fmax(0, fmax(left - x, x - left - width)),
-			fmax(0, fmax(top - y, y - top - height)));
+		struct wlr_box frame = tile_frame(candidate), visible;
+		if (!wlr_box_intersection(&visible, &frame, &area)) continue;
+		double distance = hypot(fmax(0, fmax(visible.x - x, x - visible.x - visible.width)),
+			fmax(0, fmax(visible.y - y, y - visible.y - visible.height)));
 		if (distance < best) {
 			best = distance;
 			target = candidate;
@@ -204,11 +256,10 @@ void update_tile_drop(struct view *view, bool commit) {
 		clear_tile_drop(server);
 		return;
 	}
-	int left = target->tree->node.x, top = target->tree->node.y;
-	int width = target->target.width, height = target->target.height;
-	int edge = fmin(48, width / 4);
-	bool join = x >= left + edge && x < left + width - edge;
-	bool after = join ? y >= top + height / 2 : x >= left + width / 2;
+	struct wlr_box frame = tile_frame(target);
+	int edge = fmin(48, frame.width / 4);
+	bool join = x >= frame.x + edge && x < frame.x + frame.width - edge;
+	bool after = join ? y >= frame.y + frame.height / 2.0 : x >= frame.x + frame.width / 2.0;
 	if (!join) target = column_end(target, after ? 1 : -1);
 	/* Dropping beside the source's own stack can leave it in place as a
 	 * singleton if it already occupies the boundary row. */
@@ -224,20 +275,37 @@ void update_tile_drop(struct view *view, bool commit) {
 		insert_at(view, target, after, join);
 		return;
 	}
-	struct wlr_box area;
-	wlr_output_layout_get_box(server->layout, view->output->wlr, &area);
-	int border = decoration_border(&server->config);
+	/* Highlight the hovered frame's edge, even when the insertion point
+	 * in the column list belongs to a different row. */
+	int thickness = fmin(5, join ? frame.height : frame.width);
 	struct wlr_box marker = join ?
-		(struct wlr_box){left, top + (after ? height + border : -border - titlebar_height(target)) - 2, width, 5} :
-		(struct wlr_box){left + (after ? width + border : -border) - 2,
-			area.y + server->config.outer_gap, 5, (int)fmax(1, area.height - 2 * server->config.outer_gap)};
+		(struct wlr_box){frame.x, frame.y + (after ? frame.height - thickness : 0),
+			frame.width, thickness} :
+		(struct wlr_box){frame.x + (after ? frame.width - thickness : 0), frame.y,
+			thickness, frame.height};
 	struct wlr_box visible;
 	if (!wlr_box_intersection(&visible, &marker, &area)) {
 		clear_tile_drop(server);
 		return;
 	}
 	struct wlr_scene_rect *indicator = server->drop_indicator;
+	if (!indicator->node.enabled) {
+		server->drop_fade_started = monotime();
+		animate_drop_indicator(view->output, server->drop_fade_started);
+	}
 	wlr_scene_node_set_position(&indicator->node, visible.x, visible.y);
 	wlr_scene_rect_set_size(indicator, visible.width, visible.height);
 	wlr_scene_node_set_enabled(&indicator->node, true);
+}
+
+bool animate_drop_indicator(struct output *output, double now) {
+	struct server *server = output->server;
+	if (!server->drop_fade_started || !server->grabbed || server->grabbed->output != output)
+		return false;
+	double p = animation_progress(&server->config, now - server->drop_fade_started, .12);
+	float alpha = .96f * (.35 + .65 * p);
+	const float color[] = {.26f * alpha, .72f * alpha, .95f * alpha, alpha};
+	wlr_scene_rect_set_color(server->drop_indicator, color);
+	if (p == 1) server->drop_fade_started = 0;
+	return p < 1;
 }

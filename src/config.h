@@ -19,13 +19,16 @@ struct key_config {
 	char action[256];
 };
 
+enum decoration_mode { DECORATION_AUTO, DECORATION_APPLICATION, DECORATION_VILEWM, DECORATION_NONE };
+
 /* Unset flags are zero. Otherwise they hold 1 (true) or -1 (false). */
 struct window_rule {
 	char name[64], app_id[128], title[128], output[64];
 	int floating, fullscreen, maximized, focus, blur;
+	enum decoration_mode decorations;
 	int width, height;
 	float opacity;
-	bool has_opacity;
+	bool has_opacity, has_decorations;
 };
 
 struct layer_rule {
@@ -33,8 +36,6 @@ struct layer_rule {
 	int blur;
 	int corner_radius;
 };
-
-enum decoration_mode { DECORATION_APPLICATION, DECORATION_VILEWM, DECORATION_NONE };
 
 struct config {
 	int passes, inner_gap, outer_gap, strut, border, corner_radius, cursor_size, repeat_rate, repeat_delay, monitor_count, key_count;
@@ -45,6 +46,8 @@ struct config {
 	int title_height, title_padding, title_font_size;
 	char title_font[128];
 	float title_focused_text[3], title_unfocused_text[3];
+	bool animations;
+	double animation_speed;
 	bool shadows, center_single, touchpad, numlock, focus_follows_mouse;
 	int hover_offscreen_limit;
 	char keyboard[64], terminal[256];

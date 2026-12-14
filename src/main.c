@@ -1,4 +1,6 @@
 #include "vile.h"
+#include <wlr/types/wlr_pointer_constraints_v1.h>
+#include <wlr/types/wlr_relative_pointer_v1.h>
 #include <errno.h>
 #include <wlr/types/wlr_data_control_v1.h>
 #include <wlr/types/wlr_screencopy_v1.h>
@@ -191,6 +193,7 @@ static void destroy_output(struct wl_listener *listener, void *data) {
 	struct output *output = wl_container_of(listener, output, destroy);
 	struct server *server = output->server;
 	close_output_layers(output);
+	finish_scene_fades(output);
 	wl_list_remove(&output->link);
 	wl_list_remove(&output->frame.link);
 	wl_list_remove(&output->request_state.link);
@@ -314,6 +317,7 @@ static void new_output(struct wl_listener *listener, void *data) {
 	}
 	output->server = server;
 	output->wlr = wlr;
+	wl_list_init(&output->scene_fades);
 	if (!workspace_init(output)) {
 		free(output);
 		return;
@@ -439,7 +443,6 @@ static int reload_config(void *data) {
 	}
 
 	server->config = next;
-	refresh_decoration_modes(server);
 	struct view *view;
 	wl_list_for_each(view, &server->views, link) refresh_view_config(view);
 	struct layer_surface *layer;
@@ -513,7 +516,6 @@ int main(int argc, char **argv) {
 	wl_list_init(&server.views);
 	wl_list_init(&server.keyboards);
 	wl_list_init(&server.layer_surfaces);
-	wl_list_init(&server.decorations);
 	server.display = wl_display_create();
 	if (!server.display) {
 		config_files_finish(&reload.files);
@@ -547,6 +549,9 @@ int main(int argc, char **argv) {
 	if (!wlr_screencopy_manager_v1_create(server.display) ||
 			!wlr_data_control_manager_v1_create(server.display)) goto cleanup;
 	wlr_viewporter_create(server.display);
+	server.relative_pointer = wlr_relative_pointer_manager_v1_create(server.display);
+	server.pointer_constraints = wlr_pointer_constraints_v1_create(server.display);
+	if (!server.relative_pointer || !server.pointer_constraints) goto cleanup;
 	server.layout = wlr_output_layout_create(server.display);
 	/* An opaque scene node can still contribute pixels through glass above it. */
 	if (server.effects) {
@@ -555,14 +560,19 @@ int main(int argc, char **argv) {
 	server.scene = wlr_scene_create();
 	server.backgrounds = wlr_scene_tree_create(&server.scene->tree);
 	server.layers[0] = wlr_scene_tree_create(&server.scene->tree);
+	server.layer_transitions[0] = wlr_scene_tree_create(&server.scene->tree);
 	server.layers[1] = wlr_scene_tree_create(&server.scene->tree);
+	server.layer_transitions[1] = wlr_scene_tree_create(&server.scene->tree);
 	server.windows = wlr_scene_tree_create(&server.scene->tree);
+	server.transitions = wlr_scene_tree_create(&server.scene->tree);
 	server.x11_popups = wlr_scene_tree_create(&server.scene->tree);
-	const float drop_color[] = {.26f, .72f, .95f, .96f};
+	const float drop_color[] = {.26f * .96f, .72f * .96f, .95f * .96f, .96f};
 	server.drop_indicator = wlr_scene_rect_create(&server.scene->tree, 1, 1, drop_color);
 	wlr_scene_node_set_enabled(&server.drop_indicator->node, false);
 	server.layers[2] = wlr_scene_tree_create(&server.scene->tree);
+	server.layer_transitions[2] = wlr_scene_tree_create(&server.scene->tree);
 	server.layers[3] = wlr_scene_tree_create(&server.scene->tree);
+	server.layer_transitions[3] = wlr_scene_tree_create(&server.scene->tree);
 	if (!setup_layers(&server)) goto cleanup;
 	server.scene_layout = wlr_scene_attach_output_layout(server.scene, server.layout);
 	wlr_xdg_output_manager_v1_create(server.display, server.layout);
@@ -612,6 +622,7 @@ cleanup:
 		wl_list_remove(&server.new_x11_surface.link);
 		wlr_xwayland_destroy(server.xwayland);
 	}
+	if (server.grab_resize_timer) wl_event_source_remove(server.grab_resize_timer);
 	wl_display_destroy_clients(server.display);
 	if (server.new_decoration.notify) wl_list_remove(&server.new_decoration.link);
 	if (server.new_layer.notify) wl_list_remove(&server.new_layer.link);
@@ -629,6 +640,8 @@ cleanup:
 		wl_list_remove(&server.swipe.link);
 		wl_list_remove(&server.cursor_request.link);
 		wl_list_remove(&server.pointer_focus.link);
+		wl_list_remove(&server.new_constraint.link);
+		wl_list_remove(&server.constraint_keyboard_focus.link);
 		wl_list_remove(&server.selection.link);
 		wl_list_remove(&server.primary_selection.link);
 	}
