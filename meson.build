@@ -22,3 +22,4 @@ executable('vilewm', ['src/main.c', 'src/capture.c', 'src/animation.c', 'src/lay
 
 install_data('config/vilewm-portals.conf', install_dir: get_option('datadir') / 'xdg-desktop-portal')
 install_data('config/vilewm-session.target', install_dir: get_option('libdir') / 'systemd/user')
+install_data('vilewm-update', install_dir: get_option('bindir'), install_mode: 'rwxr-xr-x')

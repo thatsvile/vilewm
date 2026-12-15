@@ -508,6 +508,7 @@ static int reload_config(void *data) {
 		next.offset != server->config.offset || next.has_background != server->config.has_background ||
 		memcmp(next.background, server->config.background, sizeof(next.background)) != 0;
 	server->config = next;
+	set_drop_indicator_color(server, server->drop_indicator->color[3]);
 	struct view *view;
 	wl_list_for_each(view, &server->views, link) refresh_view_config(view);
 	struct layer_surface *layer;
@@ -525,6 +526,12 @@ static int reload_config(void *data) {
 }
 
 int main(int argc, char **argv) {
+	if (argc > 1 && !strcmp(argv[1], "update")) {
+		argv[1] = "vilewm-update";
+		execvp(argv[1], &argv[1]);
+		perror(argv[1]);
+		return EXIT_FAILURE;
+	}
 	const char *startup = NULL, *config_path = NULL;
 	bool check_config = false;
 	enum { EFFECTS_FROM_CONFIG, EFFECTS_OFF, EFFECTS_ON } effects_option = EFFECTS_FROM_CONFIG;
@@ -543,7 +550,7 @@ int main(int argc, char **argv) {
 		} else if (!strcmp(argv[i], "-s") && i + 1 < argc) {
 			startup = argv[++i];
 		} else {
-			fprintf(stderr, "Usage: %s [-s command] [--config PATH] [--check-config] [--shader-effects | --no-effects] [--debug]\n", argv[0]);
+			fprintf(stderr, "Usage: %s [-s command] [--config PATH] [--check-config] [--shader-effects | --no-effects] [--debug]\n       %s update [--binary PATH]\n", argv[0], argv[0]);
 			return strcmp(argv[i], "--help") != 0;
 		}
 	}
@@ -645,7 +652,7 @@ int main(int argc, char **argv) {
 	server.windows = wlr_scene_tree_create(&server.scene->tree);
 	server.transitions = wlr_scene_tree_create(&server.scene->tree);
 	server.x11_popups = wlr_scene_tree_create(&server.scene->tree);
-	const float drop_color[] = {.26f * .96f, .72f * .96f, .95f * .96f, .96f};
+	const float drop_color[4] = {0};
 	server.drop_indicator = wlr_scene_rect_create(&server.scene->tree, 1, 1, drop_color);
 	wlr_scene_node_set_enabled(&server.drop_indicator->node, false);
 	server.layers[2] = wlr_scene_tree_create(&server.scene->tree);

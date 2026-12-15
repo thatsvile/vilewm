@@ -523,7 +523,7 @@ void layout_output(struct output *output) {
 			view->animating_size = true;
 		}
 		view->target = target;
-		if (!cfg->animations || direct_resize || view->fullscreened || view->maximized) {
+		if (!cfg->animations || direct_resize || view->fullscreened) {
 			view->animating_size = false;
 		}
 		if (!view->animating_size) {
@@ -940,19 +940,30 @@ static void request_resize(struct wl_listener *listener, void *data) {
 
 void set_maximized(struct view *view, bool maximized) {
 	if (view->xdg && !view->xdg->base->initialized) return;
+	struct server *server = view->server;
 	bool changed = view->maximized != maximized;
+	bool animate = changed && server->config.animations && view->positioned &&
+		view_on_workspace(view, view->output) && view->tree->node.enabled &&
+		!view->fullscreened && server->grabbed != view;
 	effects_damage_view(view);
-	if (changed && view_on_workspace(view, view->output) && view->tree->node.enabled)
-		fade_view_out(view, &view->tree->node, NULL);
+	if (animate && !view->is_floating) {
+		/* Preserve the on-screen origin as the view enters or leaves the scroll strip. */
+		view->x += maximized ? -view->output->scroll : view->output->scroll;
+	}
 	view->maximized = maximized;
 	stack_view(view);
 	titlebar_invalidate(view);
 	notify_maximized(view);
 	if (view->output && view->mapped) {
-		if (changed) fade_view_in(view);
-		view->positioned = false;
+		if (changed && !animate) {
+			view->animating_size = false;
+			view->positioned = false;
+		}
+		bool animate_resize = server->animate_resize;
+		server->animate_resize |= animate;
 		layout_output(view->output);
-		if (view == view->server->focused) reveal_view(view);
+		server->animate_resize = animate_resize;
+		if (view == server->focused) reveal_view(view);
 	}
 }
 

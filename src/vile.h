@@ -194,6 +194,7 @@ void move_view_to_output(struct view *view, struct output *destination);
 void move_tile_preview(struct view *view, double x, double y);
 void finish_view_move(struct view *view);
 void clear_tile_drop(struct server *server);
+void set_drop_indicator_color(struct server *server, float alpha);
 bool animate_drop_indicator(struct output *output, double now);
 void reveal_view(struct view *view);
 void transparency_init(struct server *server, const char *config_path);

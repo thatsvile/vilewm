@@ -1,0 +1,67 @@
+#!/bin/bash
+set -euo pipefail
+
+target=/usr/local/bin/vilewm
+case "$#" in
+    0) ;;
+    2) if [[ $1 != --binary ]]; then
+           echo 'Usage: vilewm-update [--binary PATH]' >&2
+           exit 2
+       fi
+       target=$2 ;;
+    *) echo 'Usage: vilewm-update [--binary PATH]' >&2
+       exit 2 ;;
+esac
+if (( EUID == 0 )); then
+    echo 'Run vilewm-update as your desktop user. It will ask for sudo when installing.' >&2
+    exit 1
+fi
+if [[ ! -f $target || ! -x $target ]]; then
+    echo "VileWM is missing at $target. Use --binary PATH for a different installation." >&2
+    exit 1
+fi
+target=$(realpath -- "$target")
+
+cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/vilewm"
+mkdir -p -- "$cache_dir"
+exec 9>"$cache_dir/update.lock"
+if ! flock -n 9; then
+    echo 'Another VileWM update is already running.' >&2
+    exit 1
+fi
+work=$(mktemp -d "$cache_dir/update.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+
+git clone --depth=1 --single-branch --branch main https://github.com/thatsvile/vilewm.git "$work/source"
+revision=$(git -C "$work/source" rev-parse HEAD)
+echo "Building VileWM at $revision"
+meson setup "$work/build" "$work/source" --buildtype=release
+meson compile -C "$work/build"
+"$work/build/vilewm" --help >/dev/null 2>&1
+
+# Replacing the directory entry keeps a running compositor on its old inode.
+install_update=(/bin/bash -s --)
+if [[ ! -w $target || ! -w $(dirname -- "$target") ]]; then
+    install_update=(sudo "${install_update[@]}")
+fi
+"${install_update[@]}" "$work/build/vilewm" "$target" "$revision" <<'INSTALL'
+set -euo pipefail
+source_binary=$1
+target=$2
+revision=$3
+staged=$(mktemp --tmpdir="$(dirname -- "$target")" .vilewm.XXXXXXXX)
+stamp=
+trap 'rm -f -- "$staged" "${stamp:-}"' EXIT
+install -m755 -- "$source_binary" "$staged"
+if [[ $target == /usr/local/bin/vilewm && -f /etc/vileos/vilewm-revision ]]; then
+    stamp=$(mktemp --tmpdir=/etc/vileos .vilewm-revision.XXXXXXXX)
+    printf '%s\n' "$revision" > "$stamp"
+    chmod 644 "$stamp"
+fi
+mv -fT -- "$staged" "$target"
+if [[ -n $stamp ]]; then
+    mv -fT -- "$stamp" /etc/vileos/vilewm-revision
+fi
+INSTALL
+
+echo "VileWM updated to $revision. Your next login will use the new version."

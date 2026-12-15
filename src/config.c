@@ -14,6 +14,7 @@ void config_defaults(struct config *cfg) {
 		.cursor_size = 24, .repeat_rate = 30, .repeat_delay = 300, .hover_offscreen_limit = 50,
 		.opacity = .91, .tile_width = .58, .shadows = true, .animations = true, .animation_speed = 1,
 		.active = {.36, .59, .78}, .inactive = {.13, .19, .27}, .terminal = "foot",
+		.drop_indicator_color = {.26, .72, .95},
 		.decorations = DECORATION_AUTO, .title_height = 24, .title_padding = 8, .title_font_size = 14, .title_font = "Monospace",
 		.title_focused_text = {.048, .063, .096}, .title_unfocused_text = {.9, .9, .9}};
 }
@@ -166,6 +167,7 @@ static bool setting(struct config *cfg, struct monitor_config *m, const char *se
 	FLAG("input", "numlock", numlock)
 	if (MATCH("appearance", "active")) return color_setting(cfg->active, value);
 	if (MATCH("appearance", "inactive")) return color_setting(cfg->inactive, value);
+	if (MATCH("appearance", "drop-indicator")) return color_setting(cfg->drop_indicator_color, value);
 	if (MATCH("appearance", "background")) {
 		cfg->has_background = color_setting(cfg->background, value);
 		return cfg->has_background;

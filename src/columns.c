@@ -298,14 +298,19 @@ void update_tile_drop(struct view *view, bool commit) {
 	wlr_scene_node_set_enabled(&indicator->node, true);
 }
 
+void set_drop_indicator_color(struct server *server, float alpha) {
+	const float *rgb = server->config.drop_indicator_color;
+	const float color[] = {rgb[0] * alpha, rgb[1] * alpha, rgb[2] * alpha, alpha};
+	wlr_scene_rect_set_color(server->drop_indicator, color);
+}
+
 bool animate_drop_indicator(struct output *output, double now) {
 	struct server *server = output->server;
 	if (!server->drop_fade_started || !server->grabbed || server->grabbed->output != output)
 		return false;
 	double p = animation_progress(&server->config, now - server->drop_fade_started, .12);
 	float alpha = .96f * (.35 + .65 * p);
-	const float color[] = {.26f * alpha, .72f * alpha, .95f * alpha, alpha};
-	wlr_scene_rect_set_color(server->drop_indicator, color);
+	set_drop_indicator_color(server, alpha);
 	if (p == 1) server->drop_fade_started = 0;
 	return p < 1;
 }
