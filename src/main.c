@@ -659,6 +659,8 @@ int main(int argc, char **argv) {
 	server.layer_transitions[2] = wlr_scene_tree_create(&server.scene->tree);
 	server.layers[3] = wlr_scene_tree_create(&server.scene->tree);
 	server.layer_transitions[3] = wlr_scene_tree_create(&server.scene->tree);
+	server.drag_icons = wlr_scene_tree_create(&server.scene->tree);
+	if (!server.drag_icons) goto cleanup;
 	if (!setup_layers(&server)) goto cleanup;
 	server.scene_layout = wlr_scene_attach_output_layout(server.scene, server.layout);
 	wlr_xdg_output_manager_v1_create(server.display, server.layout);
@@ -739,6 +741,8 @@ cleanup:
 		wl_list_remove(&server.new_constraint.link);
 		wl_list_remove(&server.constraint_keyboard_focus.link);
 		wl_list_remove(&server.selection.link);
+		wl_list_remove(&server.request_drag.link);
+		wl_list_remove(&server.start_drag.link);
 		wl_list_remove(&server.primary_selection.link);
 	}
 	if (server.backend) {

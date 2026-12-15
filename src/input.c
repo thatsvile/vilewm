@@ -287,7 +287,13 @@ static bool hover_visible(struct view *view) {
 	return clipped <= 0 || (visible > 0 && 100 * clipped < width * view->server->config.hover_offscreen_limit);
 }
 
+static void position_drag_icons(struct server *server) {
+	wlr_scene_node_set_position(&server->drag_icons->node,
+		round(server->cursor->x), round(server->cursor->y));
+}
+
 static void position_pointer(struct server *server, uint32_t time, bool allow_hover) {
+	if (server->seat->drag) position_drag_icons(server);
 	if (server->grabbed) {
 		if (!server->grab_edges) drag(server);
 		else if (allow_hover) queue_grab_resize(server);
@@ -779,6 +785,24 @@ static void cursor_shape_request(struct wl_listener *listener, void *data) {
 	set_cursor_shape(server, !shape || !strcmp(shape, default_cursor_shape) ? default_cursor_shape : shape);
 }
 
+static void request_drag(struct wl_listener *listener, void *data) {
+	struct server *server = wl_container_of(listener, server, request_drag);
+	struct wlr_seat_request_start_drag_event *event = data;
+	if (wlr_seat_validate_pointer_grab_serial(server->seat, event->origin, event->serial)) {
+		wlr_seat_start_pointer_drag(server->seat, event->drag, event->serial);
+	} else if (event->drag->source) {
+		wlr_data_source_destroy(event->drag->source);
+	}
+}
+
+static void start_drag(struct wl_listener *listener, void *data) {
+	struct server *server = wl_container_of(listener, server, start_drag);
+	struct wlr_drag *drag = data;
+	if (!drag->icon) return;
+	position_drag_icons(server);
+	wlr_scene_drag_icon_create(server->drag_icons, drag->icon);
+}
+
 static void selection(struct wl_listener *listener, void *data) {
 	struct server *server = wl_container_of(listener, server, selection);
 	struct wlr_seat_request_set_selection_event *event = data;
@@ -813,6 +837,8 @@ void setup_input(struct server *server) {
 	LISTEN(&server->seat->pointer_state.events.focus_change, server->pointer_focus, pointer_focus);
 	LISTEN(&server->seat->keyboard_state.events.focus_change, server->constraint_keyboard_focus, constraint_keyboard_focus);
 	LISTEN(&server->pointer_constraints->events.new_constraint, server->new_constraint, new_constraint);
+	LISTEN(&server->seat->events.request_start_drag, server->request_drag, request_drag);
+	LISTEN(&server->seat->events.start_drag, server->start_drag, start_drag);
 	LISTEN(&server->seat->events.request_set_selection, server->selection, selection);
 	LISTEN(&server->seat->events.request_set_primary_selection,
 		server->primary_selection, primary_selection);

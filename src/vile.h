@@ -121,6 +121,7 @@ struct server {
 	struct wlr_scene *scene;
 	struct wlr_ext_foreign_toplevel_list_v1 *capture_toplevels;
 	struct wl_listener capture_request;
+	struct wlr_scene_tree *drag_icons;
 	struct wlr_scene_tree *backgrounds, *windows, *transitions, *x11_popups, *layers[4], *layer_transitions[4];
 	struct wlr_xwayland *xwayland;
 	struct wl_listener new_x11_surface;
@@ -159,6 +160,7 @@ struct server {
 	struct wl_list transparent_apps;
 	struct wl_listener new_output, layout_change, new_toplevel, new_popup, new_input;
 	struct wl_listener motion, absolute, button, axis, pointer_frame, swipe;
+	struct wl_listener request_drag, start_drag;
 	struct wl_listener cursor_request, cursor_shape_request, pointer_focus, selection, primary_selection;
 };
 

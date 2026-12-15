@@ -971,6 +971,7 @@ static void paint_scene(struct output *output, GLuint target, const pixman_regio
 
 	paint_layers(output, ZWLR_LAYER_SHELL_V1_LAYER_TOP, work, pass, true);
 	paint_layers(output, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, work, pass, true);
+	wlr_scene_node_for_each_buffer(&output->server->drag_icons->node, surface_buffer, &popups);
 
 	glDisable(GL_BLEND);
 }
