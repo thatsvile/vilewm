@@ -118,7 +118,8 @@ static void set_scene_border_color(struct view *view) {
 	outline_color(&view->server->config, view->focus_highlight, color);
 	color[3] = view->alpha;
 	for (int i = 0; i < 3; i++) color[i] *= color[3];
-	wlr_scene_rect_set_color(view->border, color);
+	for (size_t i = 0; i < 4; i++)
+		wlr_scene_rect_set_color(view->borders[i], color);
 }
 
 static void border_color(struct view *view) {
@@ -204,7 +205,8 @@ static void opacity(struct wlr_scene_buffer *buffer, int x, int y, void *data) {
 
 void refresh_view_opacity(struct view *view) {
 	float app_opacity = animated_view_opacity(view, monotime());
-	view->surface_opacity = view->alpha * (view->fullscreened ? 1 : app_opacity);
+	double alpha = view->alpha * (view->fullscreened ? 1 : app_opacity);
+	view->surface_opacity = fmin(1, fmax(0, alpha));
 	wlr_scene_node_for_each_buffer(&view->content->node, opacity, view);
 }
 
@@ -274,6 +276,7 @@ void set_negotiated_titlebar(struct view *view, bool enabled) {
 }
 
 static void update_window_metadata(struct view *view) {
+	capture_view_update(view);
 	ipc_changed(view->server);
 	int old_height = titlebar_height(view);
 	effects_damage_view(view);
@@ -326,14 +329,24 @@ static void place(struct view *view) {
 	if (!intersects) {
 		return;
 	}
-	bool show_border = !view->fullscreened && border > 0 &&
-		wlr_box_intersection(&visible, &frame, &bounds);
-	if (show_border) {
-		wlr_scene_node_set_position(&view->border->node, visible.x - x, visible.y - y);
-		wlr_scene_rect_set_size(view->border, visible.width, visible.height);
-		set_scene_border_color(view);
+	/* Leave the client area open so translucent buffers blend with the scene. */
+	struct wlr_box edges[] = {
+		{frame.x, frame.y, frame.width, border},
+		{frame.x, y + h, frame.width, border},
+		{frame.x, y, border, h},
+		{x + w, y, border, h},
+	};
+	for (size_t i = 0; i < 4; i++) {
+		struct wlr_scene_rect *edge = view->borders[i];
+		bool shown = !view->fullscreened && border > 0 &&
+			wlr_box_intersection(&visible, &edges[i], &bounds);
+		if (shown) {
+			wlr_scene_node_set_position(&edge->node, visible.x - x, visible.y - y);
+			wlr_scene_rect_set_size(edge, visible.width, visible.height);
+		}
+		wlr_scene_node_set_enabled(&edge->node, shown);
 	}
-	wlr_scene_node_set_enabled(&view->border->node, show_border);
+	set_scene_border_color(view);
 	titlebar_update(view, &bounds);
 
 	/* Scene clipping is expressed in root surface coordinates. */
@@ -409,6 +422,7 @@ void layout_output(struct output *output) {
 		wlr_scene_rect_set_size(output->background, box.width, box.height);
 		wlr_scene_node_set_position(&output->background->node, box.x, box.y);
 	}
+	update_scene_backdrop(output, &box);
 	struct wlr_box full = box;
 	box = output_work_area(output);
 	const struct config *cfg = &server->config;
@@ -568,12 +582,20 @@ void focus_view(struct server *server, struct view *view) {
 		return;
 	}
 	struct view *previous = server->focused;
+	/* On return from another output, use this workspace's last focused view. */
+	struct view *local_previous = view ? view->workspace->focused : NULL;
+	if (view && previous && previous->output == view->output)
+		local_previous = previous;
 	double now = monotime();
 	server->focused = view;
 	if (view) {
 		view->workspace->focused = view;
 		server->workspace_output = view->output;
 	}
+	if (local_previous && local_previous != view && local_previous->mapped &&
+			local_previous->output == view->output && local_previous->maximized &&
+			!local_previous->fullscreened)
+		set_maximized(local_previous, false);
 	if (previous) {
 		if (previous->xdg) wlr_xdg_toplevel_set_activated(previous->xdg, false);
 		start_focus_fade(previous, now);
@@ -771,6 +793,7 @@ static void map(struct wl_listener *listener, void *data) {
 	opening_rules(view);
 	sync_view_decoration(view);
 	view->mapped = true;
+	capture_view_map(view);
 	ipc_changed(view->server);
 	view->focus_highlight = 0;
 	view->focus_started = 0;
@@ -814,6 +837,7 @@ static void unmap(struct wl_listener *listener, void *data) {
 	if (view_on_workspace(view, view->output) && view->tree->node.enabled)
 		fade_view_out(view, &view->tree->node, &view->content->node);
 	view->mapped = false;
+	capture_view_unmap(view);
 	ipc_changed(view->server);
 	view->animating_size = false;
 	if (view->workspace && view->workspace->focused == view) view->workspace->focused = NULL;
@@ -866,6 +890,9 @@ static void commit(struct wl_listener *listener, void *data) {
 			}
 			place(view);
 			effects_damage_view(view);
+		} else {
+			/* A commit can introduce new scene buffers without resizing the view. */
+			refresh_view_opacity(view);
 		}
 	}
 }
@@ -873,6 +900,7 @@ static void commit(struct wl_listener *listener, void *data) {
 static void destroy(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct view *view = wl_container_of(listener, view, destroy);
+	capture_view_unmap(view);
 	view->animating_size = false;
 	wl_list_remove(&view->map.link);
 	wl_list_remove(&view->unmap.link);
@@ -978,9 +1006,13 @@ static struct view *create_view(struct server *server) {
 	float color[4];
 	outline_color(&server->config, 0, color);
 	color[3] = 1;
-	view->border = wlr_scene_rect_create(view->tree, 1, 1, color);
+	bool decorated = true;
+	for (size_t i = 0; i < 4; i++) {
+		view->borders[i] = wlr_scene_rect_create(view->tree, 1, 1, color);
+		decorated &= view->borders[i] != NULL;
+	}
 	view->titlebar = wlr_scene_buffer_create(view->tree, NULL);
-	if (!view->border || !view->titlebar) {
+	if (!decorated || !view->titlebar) {
 		wlr_scene_node_destroy(&view->tree->node);
 		free(view);
 		return NULL;
@@ -1062,7 +1094,8 @@ static void x11_update_management(struct view *view) {
 		wl_list_remove(&view->link);
 		wl_list_init(&view->link);
 		view->output = NULL;
-		wlr_scene_node_set_enabled(&view->border->node, false);
+		for (size_t i = 0; i < 4; i++)
+			wlr_scene_node_set_enabled(&view->borders[i]->node, false);
 		wlr_scene_node_set_enabled(&view->titlebar->node, false);
 		wlr_scene_node_reparent(&view->tree->node, server->x11_popups);
 	}

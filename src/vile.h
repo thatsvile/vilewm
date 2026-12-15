@@ -18,13 +18,14 @@
 } while (0)
 
 struct gpu_output {
-	unsigned scene_texture, sample_texture, blur_texture, blur_fbo, fbo, cache_texture, cache_fbo;
+	unsigned scene_texture, wallpaper_texture, fbo, cache_texture, cache_fbo;
 	int width, height;
-	bool failed, cache_failed, logged_cached_mode;
+	bool wallpaper_dirty;
+	bool failed, cache_failed, direct_failed, logged_cached_mode, logged_direct_mode;
 	struct wlr_damage_ring history;
 	struct wlr_drm_syncobj_timeline *render_timeline;
 	uint64_t render_point;
-	bool timeline_checked;
+	bool timeline_checked, client_sync_failed;
 };
 
 struct workspace {
@@ -39,12 +40,14 @@ struct output {
 	struct wlr_output *wlr;
 	struct wlr_scene_output *scene;
 	struct wlr_scene_rect *background;
+	struct wlr_scene_buffer *backdrop;
+	int backdrop_width;
 	struct wl_list workspaces, scene_fades;
 	struct workspace *workspace;
 	struct wl_list link;
 	struct wl_listener frame, destroy, request_state;
 	struct wl_listener before_output_damage, after_output_damage;
-	pixman_region32_t saved_scene_damage;
+	pixman_region32_t saved_scene_damage, output_damage, cursor_region;
 	bool separating_output_damage, needs_copy;
 	struct gpu_output gpu;
 	struct wlr_box usable;
@@ -76,12 +79,15 @@ struct view {
 	struct wlr_xwayland_surface *x11;
 	struct wl_listener associate, dissociate, request_configure, request_activate, set_geometry, set_override_redirect;
 	struct wlr_scene_tree *tree, *content;
+	struct wlr_scene *capture_scene;
+	struct wlr_ext_foreign_toplevel_handle_v1 *capture_handle;
+	struct wlr_ext_image_capture_source_v1 *capture_source;
 	struct wlr_scene_buffer *titlebar;
 	struct wlr_texture *title_texture;
 	int title_width, title_height, title_pixel_width, title_pixel_height;
 	bool title_dirty, title_mode_visible;
 	double title_fade_started;
-	struct wlr_scene_rect *border;
+	struct wlr_scene_rect *borders[4];
 	struct wl_list link;
 	struct wl_listener map, unmap, commit, destroy, move, resize, maximize, fullscreen, app_id, title;
 	bool mapped, fullscreened, maximized, positioned;
@@ -113,6 +119,8 @@ struct server {
 	struct wlr_renderer *renderer;
 	struct wlr_allocator *allocator;
 	struct wlr_scene *scene;
+	struct wlr_ext_foreign_toplevel_list_v1 *capture_toplevels;
+	struct wl_listener capture_request;
 	struct wlr_scene_tree *backgrounds, *windows, *transitions, *x11_popups, *layers[4], *layer_transitions[4];
 	struct wlr_xwayland *xwayland;
 	struct wl_listener new_x11_surface;
@@ -132,6 +140,7 @@ struct server {
 	struct wlr_pointer_constraint_v1 *constraint;
 	struct wl_listener new_constraint, constraint_destroy, constraint_region, constraint_keyboard_focus;
 	struct wlr_xcursor_manager *cursor_theme;
+	const char *cursor_shape;
 	struct wlr_seat *seat;
 	struct wl_list outputs, views, keyboards;
 	struct view *focused, *grabbed;
@@ -143,14 +152,14 @@ struct server {
 	uint32_t grab_edges, grab_button;
 	bool tile_drag_moved, animate_resize, grab_centered;
 	unsigned pointers;
-	bool spawn_floating, effects, trace_damage, default_cursor;
-	enum { DAMAGE_CACHE, DAMAGE_FULL, SCENE_REFERENCE, DAMAGE_NORMAL } repaint_mode;
+	bool spawn_floating, effects, trace_damage, explicit_sync;
+	enum { DAMAGE_DIRECT, DAMAGE_CACHE, DAMAGE_CACHE_PARTIAL, DAMAGE_FULL, SCENE_REFERENCE, DAMAGE_NORMAL } repaint_mode;
 	const char *terminal;
 	char *transparency_path;
 	struct wl_list transparent_apps;
 	struct wl_listener new_output, layout_change, new_toplevel, new_popup, new_input;
 	struct wl_listener motion, absolute, button, axis, pointer_frame, swipe;
-	struct wl_listener cursor_request, pointer_focus, selection, primary_selection;
+	struct wl_listener cursor_request, cursor_shape_request, pointer_focus, selection, primary_selection;
 };
 
 double monotime(void);
@@ -207,12 +216,20 @@ struct view_clips {
 	struct surface_clip body, title;
 	float motion[2];
 };
+struct retained_outline {
+	struct wlr_box quad, mask;
+	float top_radius, bottom_radius, width;
+	float motion[2], color[4];
+};
 struct view_clips effects_view_clips(struct output *output, struct view *view, int title);
+struct retained_outline effects_view_outline(struct output *output, struct view *view,
+	int title, const struct view_clips *clips);
 const struct surface_clip *retained_buffer_clip(struct wlr_scene_buffer *buffer, const float **motion);
 bool animate_scene_fades(struct output *output, double now);
 void finish_scene_fades(struct output *output);
 void for_each_retained_buffer(struct output *output, struct wlr_scene_tree *parent,
-	wlr_scene_buffer_iterator_func_t iterator, void *data);
+	wlr_scene_buffer_iterator_func_t iterator,
+	void (*outline)(const struct retained_outline *, float alpha, void *data), void *data);
 struct wlr_texture *retained_buffer_texture(struct wlr_scene_buffer *buffer);
 void fade_view_in(struct view *view);
 float animated_view_opacity(struct view *view, double now);
@@ -242,6 +259,10 @@ void refresh_view_decoration(struct view *view);
 void sync_view_decoration(struct view *view);
 void set_negotiated_titlebar(struct view *view, bool enabled);
 void setup_shell(struct server *server);
+bool setup_capture(struct server *server);
+void capture_view_map(struct view *view);
+void capture_view_update(struct view *view);
+void capture_view_unmap(struct view *view);
 void setup_xwayland(struct server *server, struct wlr_compositor *compositor);
 struct wlr_surface *view_surface(const struct view *view);
 const char *view_app_id(const struct view *view);
@@ -255,6 +276,8 @@ void setup_input(struct server *server);
 bool reload_input(struct server *server, const struct config *next);
 void refresh_view_config(struct view *view);
 void refresh_layer_rule(struct layer_surface *layer);
+struct wlr_buffer *scene_color_buffer(const float color[static 4]);
+void update_scene_backdrop(struct output *output, const struct wlr_box *box);
 void background_color(const struct config *cfg, float color[static 4]);
 void update_pointer(struct server *server, uint32_t time);
 void start_grab(struct view *view, uint32_t edges, uint32_t button);
@@ -262,6 +285,7 @@ void effects_damage_view(struct view *view);
 void effects_damage_outline(struct view *view);
 void outline_color(const struct config *cfg, double focus, float color[static 4]);
 bool effects_frame(struct output *output);
+bool effects_output_needs_pass(struct output *output);
 void effects_finish(struct output *output);
 void effects_shutdown(struct server *server);
 

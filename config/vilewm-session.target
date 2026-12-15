@@ -1,0 +1,6 @@
+[Unit]
+Description=VileWM graphical session
+Wants=graphical-session-pre.target
+After=graphical-session-pre.target
+BindsTo=graphical-session.target
+Before=graphical-session.target

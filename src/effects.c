@@ -1,18 +1,21 @@
 #include "vile.h"
 
 #include <EGL/egl.h>
+#include <EGL/eglext.h>
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #include <wlr/backend.h>
 #include <wlr/render/drm_syncobj.h>
 #include <wlr/render/egl.h>
 #include <wlr/render/gles2.h>
 #include <wlr/render/pass.h>
 #include <wlr/types/wlr_buffer.h>
+#include <wlr/types/wlr_linux_drm_syncobj_v1.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/util/log.h>
 
@@ -63,7 +66,16 @@ static const char decoration_source[] = SHAPE
 	"    gl_FragColor = vec4(0., 0., 0., max(0., a)); return;\n"
 	"  }\n"
 	"  vec2 uv = pixel/frame;\n"
-	"  if (params.x > 6.5) { vec4 sample = texture2D(tex, uv); float a = coverage(distanceToEdge(pixel)) * params.y; gl_FragColor = sample * a; return; }\n"
+	"  if (params.x > 7.5) {\n"
+	"    float d = distanceToEdge(pixel);\n"
+	"    float a = coverage(d) * smoothstep(-params.z-1., -params.z+.5, d) * color.a * params.y;\n"
+	"    gl_FragColor = vec4(color.rgb*a, a); return;\n"
+	"  }\n"
+	"  if (params.x > 6.5) {\n"
+	"    vec2 sample_uv = params.z > .5 ? (pixel - mask.xy) / mask.zw : uv;\n"
+	"    float a = coverage(distanceToEdge(pixel)) * params.y;\n"
+	"    gl_FragColor = texture2D(tex, sample_uv) * a; return;\n"
+	"  }\n"
 	"  if (params.x > 5.5) { gl_FragColor = color; return; }\n"
 	"  if (params.x > 3.5) {\n"
 	"    vec2 d = (params.x < 4.5 ? vec2(params.w, 0.) : vec2(0., params.w)) / frame;\n"
@@ -169,22 +181,23 @@ static bool current(struct server *server, EGLDisplay *display) {
 
 static void delete_targets(struct gpu_output *gpu) {
 	glDeleteTextures(1, &gpu->scene_texture);
-	glDeleteTextures(1, &gpu->sample_texture);
-	glDeleteTextures(1, &gpu->blur_texture);
-	glDeleteFramebuffers(1, &gpu->blur_fbo);
-	gpu->blur_texture = gpu->blur_fbo = 0;
+	glDeleteTextures(1, &gpu->wallpaper_texture);
+	gpu->wallpaper_texture = 0;
+	gpu->wallpaper_dirty = true;
 	glDeleteFramebuffers(1, &gpu->fbo);
 	glDeleteTextures(1, &gpu->cache_texture);
 	glDeleteFramebuffers(1, &gpu->cache_fbo);
 	gpu->cache_fbo = gpu->cache_texture = 0;
 	gpu->cache_failed = false;
-	gpu->scene_texture = gpu->sample_texture = gpu->fbo = 0;
+	gpu->direct_failed = false;
+	gpu->logged_direct_mode = false;
+	gpu->scene_texture = gpu->fbo = 0;
 	gpu->width = gpu->height = 0;
 }
 
 void effects_finish(struct output *output) {
 	struct gpu_output *gpu = &output->gpu;
-	if (gpu->fbo) {
+	if (gpu->width) {
 		EGLDisplay display;
 		if (current(output->server, &display)) {
 			delete_targets(gpu);
@@ -208,7 +221,7 @@ void effects_shutdown(struct server *server) {
 	}
 }
 
-static GLuint make_texture(int width, int height) {
+static GLuint make_texture(int width, int height, GLenum format) {
 	GLuint id;
 	glGenTextures(1, &id);
 	glBindTexture(GL_TEXTURE_2D, id);
@@ -216,27 +229,31 @@ static GLuint make_texture(int width, int height) {
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+	glTexImage2D(GL_TEXTURE_2D, 0, format, width, height, 0, format, GL_UNSIGNED_BYTE, NULL);
 	return id;
 }
 
-static bool ensure_targets(struct gpu_output *gpu, int width, int height) {
-	if (width == gpu->width && height == gpu->height) {
-		return true;
-	}
+static void configure_targets(struct gpu_output *gpu, int width, int height) {
+	if (width == gpu->width && height == gpu->height)
+		return;
 	delete_targets(gpu);
-	gpu->scene_texture = make_texture(width, height);
-	gpu->sample_texture = make_texture(width, height);
+	gpu->width = width;
+	gpu->height = height;
+}
+
+static bool ensure_scene_target(struct gpu_output *gpu) {
+	if (gpu->fbo) return true;
+	gpu->scene_texture = make_texture(gpu->width, gpu->height, GL_RGBA);
 	glGenFramebuffers(1, &gpu->fbo);
 	glBindFramebuffer(GL_FRAMEBUFFER, gpu->fbo);
 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gpu->scene_texture, 0);
-	if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE || glGetError() != GL_NO_ERROR) {
-		delete_targets(gpu);
-		return false;
-	}
-	gpu->width = width;
-	gpu->height = height;
-	return true;
+	bool complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+	GLenum error = glGetError();
+	if (complete && error == GL_NO_ERROR) return true;
+	glDeleteFramebuffers(1, &gpu->fbo);
+	glDeleteTextures(1, &gpu->scene_texture);
+	gpu->fbo = gpu->scene_texture = 0;
+	return false;
 }
 
 static struct wlr_box pixels(struct output *output, int x, int y, int w, int h) {
@@ -262,11 +279,6 @@ static struct wlr_box glass_bounds(struct output *output, struct view *view) {
 	/* Outline width, maximum subpixel displacement, and coverage fringe. */
 	return outset(view_box(output, view, titlebar_height(view), 0),
 		ceil(decoration_border(&view->server->config) * scale) + ceil(.5 * scale) + 2);
-}
-
-static int blur_radius(struct output *output) {
-	const struct config *cfg = &output->server->config;
-	return cfg->passes * (ceil(2 * cfg->offset * output->wlr->scale) + 1);
 }
 
 static void damage_view_on_output(struct output *output, struct view *view) {
@@ -324,71 +336,168 @@ static bool glass_view(struct output *output, struct view *view) {
 		!view->fullscreened && !wlr_box_empty(&view->geometry);
 }
 
+bool effects_output_needs_pass(struct output *output) {
+	struct server *server = output->server;
+	if (output->gpu.failed || server->repaint_mode == SCENE_REFERENCE)
+		return false;
+	if (server->repaint_mode != DAMAGE_DIRECT)
+		return true;
+	if (!server->config.has_background || !wl_list_empty(&output->scene_fades))
+		return true;
+
+	struct wlr_scene_node *node;
+	wl_list_for_each(node, &server->windows->children, link) {
+		struct view *view = node->data;
+		if (glass_view(output, view))
+			return true;
+	}
+	if (server->config.passes) {
+		for (int z = 0; z < 4; z++) {
+			wl_list_for_each(node, &server->layers[z]->children, link) {
+				struct layer_surface *layer = node->data;
+				if (node->enabled && layer->output == output && layer->blur)
+					return true;
+			}
+		}
+	}
+	return false;
+}
+
 static struct wlr_box layer_bounds(struct output *output, struct layer_surface *layer) {
 	struct wlr_scene_node *node = &layer->scene->tree->node;
 	struct wlr_surface *surface = layer->wlr->surface;
 	return pixels(output, node->x, node->y, surface->current.width, surface->current.height);
 }
 
-static void grow(pixman_region32_t *result, const pixman_region32_t *source, int radius) {
-	int count;
-	pixman_box32_t *rects = pixman_region32_rectangles(source, &count);
-	for (int i = 0; i < count; i++) {
-		pixman_box32_t b = rects[i];
-		pixman_region32_union_rect(result, result, b.x1 - radius, b.y1 - radius,
-			b.x2 - b.x1 + radius * 2, b.y2 - b.y1 + radius * 2);
-	}
-}
-
-static void blur_damage(pixman_region32_t *region, struct wlr_box box, int radius, bool samples) {
-	if (wlr_box_empty(&box)) return;
-	pixman_region32_t affected;
-	pixman_region32_init(&affected);
-	if (samples) {
-		pixman_region32_intersect_rect(&affected, region, box.x, box.y, box.width, box.height);
-		grow(region, &affected, radius);
-	} else {
-		grow(&affected, region, radius);
-		pixman_region32_intersect_rect(&affected, &affected, box.x, box.y, box.width, box.height);
-		pixman_region32_union(region, region, &affected);
-	}
-	pixman_region32_fini(&affected);
-}
-
-static void blur_tree_damage(struct output *output, struct wlr_scene_tree *tree,
-		pixman_region32_t *region, bool samples) {
-	int radius = blur_radius(output);
-	if (!radius) return;
-	struct wl_list *head = &tree->children;
-	for (struct wl_list *link = samples ? head->prev : head->next; link != head;
-			link = samples ? link->prev : link->next) {
-		struct wlr_scene_node *node = wl_container_of(link, node, link);
-		if (!node->enabled) continue;
-		if (tree == output->server->windows) {
-			struct view *view = node->data;
-			if (glass_view(output, view) && view->rule.blur >= 0)
-				blur_damage(region, glass_bounds(output, view), radius, samples);
+static struct wlr_box surface_rect(struct output *output, struct wlr_scene_buffer *buffer,
+		struct wlr_scene_surface *scene, struct wlr_texture *texture, int x, int y) {
+	int width = buffer->dst_width, height = buffer->dst_height;
+	if (width <= 0 || height <= 0) {
+		bool rotated = (buffer->transform & 1) != 0;
+		if (scene) {
+			width = scene->surface->current.width;
+			height = scene->surface->current.height;
 		} else {
-			struct layer_surface *layer = node->data;
-			if (layer->output == output && layer->blur)
-				blur_damage(region, layer_bounds(output, layer), radius, samples);
+			width = rotated ? texture->height : texture->width;
+			height = rotated ? texture->width : texture->height;
 		}
 	}
+	return pixels(output, x, y, width, height);
 }
 
-static void blur_scene_damage(struct output *output, pixman_region32_t *region, bool samples) {
-	struct server *server = output->server;
-	struct wlr_scene_tree *order[] = {
-		server->layers[0], server->layers[1], server->windows, server->layers[2], server->layers[3],
-	};
-	for (int i = 0; i < 5; i++) blur_tree_damage(output, order[samples ? 4 - i : i], region, samples);
+struct opaque_surfaces {
+	struct output *output;
+	struct wlr_surface *root;
+	const struct view_clips *clips;
+	pixman_region32_t *opaque;
+};
+
+static void opaque_surface(struct wlr_scene_buffer *buffer, int x, int y, void *data) {
+	struct opaque_surfaces *surfaces = data;
+	struct wlr_scene_surface *scene = wlr_scene_surface_try_from_buffer(buffer);
+	if (!scene || buffer->opacity < 1 ||
+			wlr_surface_get_root_surface(scene->surface) != surfaces->root) return;
+	struct wlr_surface *surface = scene->surface;
+	struct wlr_texture *texture = wlr_surface_get_texture(surface);
+	if (!texture || !wlr_texture_is_gles2(texture)) return;
+
+	struct wlr_gles2_texture_attribs attrs;
+	wlr_gles2_texture_get_attribs(texture, &attrs);
+	if (attrs.target != GL_TEXTURE_2D && !external.id) return;
+	struct wlr_box rect = surface_rect(surfaces->output, buffer, scene, texture, x, y);
+	if (wlr_box_empty(&rect)) return;
+	if (surfaces->clips) {
+		rect.x += surfaces->clips->motion[0];
+		rect.y += surfaces->clips->motion[1];
+	}
+	pixman_box32_t surface_box = {0, 0, surface->current.width, surface->current.height};
+	if (!attrs.has_alpha || pixman_region32_contains_rectangle(&surface->opaque_region, &surface_box) ==
+			PIXMAN_REGION_IN) {
+		pixman_region32_union_rect(surfaces->opaque, surfaces->opaque,
+			rect.x, rect.y, rect.width, rect.height);
+		return;
+	}
+
+	/* Map declared opaque rectangles through the same crop as the texture.
+	 * For rotated partial regions keep the backdrop rather than assume coverage. */
+	if (buffer->transform != WL_OUTPUT_TRANSFORM_NORMAL ||
+			!pixman_region32_not_empty(&surface->opaque_region)) return;
+	struct wlr_fbox natural;
+	wlr_surface_get_buffer_source_box(surface, &natural);
+	if (natural.width <= 0 || natural.height <= 0 || surface->current.width <= 0 ||
+			surface->current.height <= 0) return;
+	struct wlr_fbox source = buffer->src_box;
+	if (source.width <= 0 || source.height <= 0)
+		source = (struct wlr_fbox){0, 0, texture->width, texture->height};
+	double nx = natural.width / surface->current.width, ny = natural.height / surface->current.height;
+	double sx = rect.width / source.width, sy = rect.height / source.height;
+	int count;
+	pixman_box32_t *boxes = pixman_region32_rectangles(&surface->opaque_region, &count);
+	for (int i = 0; i < count; i++) {
+		/* Stay inside the opaque texels even when sampling linearly. */
+		int left = fmax(rect.x, ceil(rect.x + (natural.x + boxes[i].x1 * nx - source.x + .5) * sx));
+		int top = fmax(rect.y, ceil(rect.y + (natural.y + boxes[i].y1 * ny - source.y + .5) * sy));
+		int right = fmin(rect.x + rect.width,
+			floor(rect.x + (natural.x + boxes[i].x2 * nx - source.x - .5) * sx));
+		int bottom = fmin(rect.y + rect.height,
+			floor(rect.y + (natural.y + boxes[i].y2 * ny - source.y - .5) * sy));
+		if (right > left && bottom > top)
+			pixman_region32_union_rect(surfaces->opaque, surfaces->opaque,
+				left, top, right - left, bottom - top);
+	}
 }
 
-static void dependencies(struct output *output, pixman_region32_t *work,
-		const pixman_region32_t *damage) {
-	pixman_region32_copy(work, damage);
-	blur_scene_damage(output, work, true);
-	pixman_region32_intersect_rect(work, work, 0, 0, output->wlr->width, output->wlr->height);
+static void subtract_opaque_surfaces(struct output *output, struct wlr_scene_node *node,
+		struct wlr_surface *root, const struct view_clips *clips, pixman_region32_t *region) {
+	pixman_region32_t opaque;
+	pixman_region32_init(&opaque);
+	struct opaque_surfaces surfaces = {output, root, clips, &opaque};
+	wlr_scene_node_for_each_buffer(node, opaque_surface, &surfaces);
+	if (clips) {
+		/* Leave the rounded and antialiased corners available to the backdrop. */
+		struct wlr_box box = clips->body.box;
+		box.x += clips->motion[0];
+		box.y += clips->motion[1];
+		int limit = fmin(box.width, box.height) / 2;
+		int top = fmin(limit, ceil(clips->body.top_radius));
+		int bottom = fmin(limit, ceil(clips->body.bottom_radius));
+		int inset = fmax(top, bottom);
+		pixman_region32_t interior;
+		pixman_region32_init(&interior);
+		if (box.width > 2 * inset && box.height > 0)
+			pixman_region32_union_rect(&interior, &interior, box.x + inset, box.y,
+				box.width - 2 * inset, box.height);
+		if (box.width > 0 && box.height > top + bottom)
+			pixman_region32_union_rect(&interior, &interior, box.x, box.y + top,
+				box.width, box.height - top - bottom);
+		pixman_region32_intersect(&opaque, &opaque, &interior);
+		pixman_region32_fini(&interior);
+	}
+	pixman_region32_subtract(region, region, &opaque);
+	pixman_region32_fini(&opaque);
+}
+
+static struct wlr_box glass_quad(const struct view_clips *clips, int title) {
+	struct wlr_box quad = outset(clips->title.box, 1);
+	if (title) {
+		quad.height -= clips->body.box.y - quad.y;
+		quad.y = clips->body.box.y;
+	}
+	return quad;
+}
+
+static void view_glass_region(struct output *output, struct view *view,
+		const struct view_clips *clips, struct wlr_box quad, pixman_region32_t *region) {
+	quad.x += clips->motion[0];
+	quad.y += clips->motion[1];
+	pixman_region32_init_rect(region, quad.x, quad.y, quad.width, quad.height);
+	subtract_opaque_surfaces(output, &view->tree->node, view_surface(view), clips, region);
+}
+
+static void layer_blur_region(struct output *output, struct layer_surface *layer,
+		struct wlr_box box, pixman_region32_t *region) {
+	pixman_region32_init_rect(region, box.x, box.y, box.width, box.height);
+	subtract_opaque_surfaces(output, &layer->tree->node, layer->wlr->surface, NULL, region);
 }
 
 /* The wlroots GLES FBO maps buffer row zero to GL row zero. */
@@ -439,10 +548,111 @@ static void draw(const struct gpu_output *gpu, const struct program *p, const st
 struct layer {
 	struct output *output;
 	struct view *view;
+	struct wlr_render_pass *pass;
 	const pixman_region32_t *work;
 	struct view_clips clips;
 	bool retained;
 };
+
+/* Draw the fully covered pixels through wlroots. Leave antialiased edges
+ * to the custom shader so the clipping and corner geometry stay identical. */
+static void paint_native_surface(struct layer *layer, struct wlr_scene_buffer *buffer,
+		struct wlr_texture *texture, const struct wlr_fbox *src, struct wlr_box rect,
+		const struct surface_clip *clip, const float *motion, bool opaque,
+		pixman_region32_t *shader_damage) {
+	int dx = motion ? motion[0] : 0;
+	int dy = motion ? motion[1] : 0;
+	rect.x += dx;
+	rect.y += dy;
+	pixman_region32_t native;
+	pixman_region32_init(&native);
+	pixman_region32_intersect_rect(&native, shader_damage, rect.x, rect.y, rect.width, rect.height);
+	if (clip) {
+		struct wlr_box box = clip->box;
+		int limit = (fmin(box.width, box.height) + 1) / 2;
+		int top = fmin(limit, ceil(clip->top_radius + .5f));
+		int bottom = fmin(limit, ceil(clip->bottom_radius + .5f));
+		int inset = fmax(top, bottom);
+		pixman_region32_t interior;
+		pixman_region32_init(&interior);
+		box.x += dx;
+		box.y += dy;
+		if (box.width > 2 * inset && box.height > 0)
+			pixman_region32_union_rect(&interior, &interior, box.x + inset, box.y,
+				box.width - 2 * inset, box.height);
+		if (box.width > 0 && box.height > top + bottom)
+			pixman_region32_union_rect(&interior, &interior, box.x, box.y + top,
+				box.width, box.height - top - bottom);
+		pixman_region32_intersect(&native, &native, &interior);
+		pixman_region32_intersect_rect(shader_damage, shader_damage,
+			box.x, box.y, box.width, box.height);
+		pixman_region32_fini(&interior);
+	}
+	if (pixman_region32_not_empty(&native)) {
+		struct wlr_color_primaries primaries;
+		if (buffer->primaries)
+			wlr_color_primaries_from_named(&primaries, buffer->primaries);
+		bool unscaled = src->x == floor(src->x) && src->y == floor(src->y) &&
+			src->width == rect.width && src->height == rect.height;
+		/* wlroots clips against its own region. The shader's last scissor
+		 * would silently clip that draw to the previous effect rectangle. */
+		glDisable(GL_SCISSOR_TEST);
+		wlr_render_pass_add_texture(layer->pass, &(struct wlr_render_texture_options){
+			.texture = texture,
+			.src_box = *src,
+			.dst_box = rect,
+			.alpha = &buffer->opacity,
+			.clip = &native,
+			.filter_mode = unscaled ? WLR_SCALE_FILTER_NEAREST : WLR_SCALE_FILTER_BILINEAR,
+			.blend_mode = opaque && buffer->opacity == 1 ?
+				WLR_RENDER_BLEND_MODE_NONE : WLR_RENDER_BLEND_MODE_PREMULTIPLIED,
+			.transfer_function = buffer->transfer_function,
+			.primaries = buffer->primaries ? &primaries : NULL,
+			.color_encoding = buffer->color_encoding,
+			.color_range = buffer->color_range,
+		});
+		glBindBuffer(GL_ARRAY_BUFFER, 0);
+		glActiveTexture(GL_TEXTURE0);
+		glEnable(GL_SCISSOR_TEST);
+		glEnable(GL_BLEND);
+		glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+		pixman_region32_subtract(shader_damage, shader_damage, &native);
+	}
+	pixman_region32_fini(&native);
+}
+
+static bool synchronize_surface(struct output *output, struct wlr_surface *surface) {
+	struct wlr_linux_drm_syncobj_surface_v1_state *sync =
+		wlr_linux_drm_syncobj_v1_get_surface_state(surface);
+	if (!sync || !sync->acquire_timeline) return true;
+	struct gpu_output *gpu = &output->gpu;
+	if (!gpu->render_timeline) return false;
+
+	static PFNEGLCREATESYNCKHRPROC create_sync;
+	static PFNEGLWAITSYNCKHRPROC wait_sync;
+	static PFNEGLDESTROYSYNCKHRPROC destroy_sync;
+	if (!create_sync) {
+		create_sync = (PFNEGLCREATESYNCKHRPROC)eglGetProcAddress("eglCreateSyncKHR");
+		wait_sync = (PFNEGLWAITSYNCKHRPROC)eglGetProcAddress("eglWaitSyncKHR");
+		destroy_sync = (PFNEGLDESTROYSYNCKHRPROC)eglGetProcAddress("eglDestroySyncKHR");
+	}
+	if (!create_sync || !wait_sync || !destroy_sync) return false;
+
+	int fence_fd = wlr_drm_syncobj_timeline_export_sync_file(sync->acquire_timeline, sync->acquire_point);
+	if (fence_fd < 0) return false;
+	EGLDisplay display = eglGetCurrentDisplay();
+	const EGLint attributes[] = {EGL_SYNC_NATIVE_FENCE_FD_ANDROID, fence_fd, EGL_NONE};
+	EGLSyncKHR fence = create_sync(display, EGL_SYNC_NATIVE_FENCE_ANDROID, attributes);
+	if (fence == EGL_NO_SYNC_KHR) {
+		close(fence_fd);
+		return false;
+	}
+	/* EGL owns the imported FD. The wait is queued before any texture reads. */
+	bool ok = wait_sync(display, fence, 0) == EGL_TRUE;
+	destroy_sync(display, fence);
+	return ok && wlr_linux_drm_syncobj_v1_state_add_release_point(sync,
+		gpu->render_timeline, gpu->render_point, output->wlr->event_loop);
+}
 
 static void surface_buffer(struct wlr_scene_buffer *buffer, int x, int y, void *data) {
 	struct layer *layer = data;
@@ -462,18 +672,7 @@ static void surface_buffer(struct wlr_scene_buffer *buffer, int x, int y, void *
 	if (!p->id) {
 		return;
 	}
-	int w = buffer->dst_width, h = buffer->dst_height;
-	if (w <= 0 || h <= 0) {
-		bool rotated = (buffer->transform & 1) != 0;
-		if (scene) {
-			w = scene->surface->current.width;
-			h = scene->surface->current.height;
-		} else {
-			w = rotated ? texture->height : texture->width;
-			h = rotated ? texture->width : texture->height;
-		}
-	}
-	struct wlr_box rect = pixels(layer->output, x, y, w, h);
+	struct wlr_box rect = surface_rect(layer->output, buffer, scene, texture, x, y);
 	if (wlr_box_empty(&rect)) {
 		return;
 	}
@@ -498,6 +697,28 @@ static void surface_buffer(struct wlr_scene_buffer *buffer, int x, int y, void *
 	if (layer->retained) clip = retained_buffer_clip(buffer, &motion);
 	else if (title) clip = &layer->clips.title;
 	else if (body && !view->fullscreened) clip = &layer->clips.body;
+	pixman_region32_t shader_damage;
+	pixman_region32_init(&shader_damage);
+	int dx = motion ? motion[0] : 0;
+	int dy = motion ? motion[1] : 0;
+	pixman_region32_intersect_rect(&shader_damage, layer->work,
+		rect.x + dx, rect.y + dy, rect.width, rect.height);
+	if (!pixman_region32_not_empty(&shader_damage)) {
+		pixman_region32_fini(&shader_damage);
+		return;
+	}
+	if (scene && !synchronize_surface(layer->output, scene->surface)) {
+		layer->output->gpu.client_sync_failed = true;
+		pixman_region32_fini(&shader_damage);
+		return;
+	}
+	if (layer->pass && buffer->transform == WL_OUTPUT_TRANSFORM_NORMAL)
+		paint_native_surface(layer, buffer, texture, &src, rect, clip, motion,
+			!attrs.has_alpha, &shader_damage);
+	if (!pixman_region32_not_empty(&shader_damage)) {
+		pixman_region32_fini(&shader_damage);
+		return;
+	}
 	const float params[4] = {clip != NULL, buffer->opacity, !attrs.has_alpha, 0};
 	/* An unscaled, pixel-aligned client needs no interpolation. Keep
 	 * linear filtering for viewport crops and scaled surfaces. */
@@ -513,86 +734,37 @@ static void surface_buffer(struct wlr_scene_buffer *buffer, int x, int y, void *
 	glTexParameteri(attrs.target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 	draw(&layer->output->gpu, p, &rect, clip ? &clip->box : &rect,
 		clip ? clip->top_radius : 0, clip ? clip->bottom_radius : 0,
-		params, NULL, uv, motion, layer->work);
+		params, NULL, uv, motion, &shader_damage);
 	glBindTexture(attrs.target, 0);
+	pixman_region32_fini(&shader_damage);
 }
 
-static void blur_snapshot(struct output *output, const pixman_region32_t *region) {
-	struct gpu_output *gpu = &output->gpu;
-	const struct config *cfg = &output->server->config;
-	if (!cfg->passes || !pixman_region32_not_empty(region)) return;
-	if (!gpu->blur_fbo) {
-		gpu->blur_texture = make_texture(gpu->width, gpu->height);
-		glGenFramebuffers(1, &gpu->blur_fbo);
-		glBindFramebuffer(GL_FRAMEBUFFER, gpu->blur_fbo);
-		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gpu->blur_texture, 0);
-		bool complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-		GLenum error = glGetError();
-		if (!complete || error != GL_NO_ERROR) {
-			glDeleteTextures(1, &gpu->blur_texture);
-			glDeleteFramebuffers(1, &gpu->blur_fbo);
-			gpu->blur_texture = gpu->blur_fbo = 0;
-			glBindFramebuffer(GL_FRAMEBUFFER, gpu->fbo);
-			glBindTexture(GL_TEXTURE_2D, gpu->sample_texture);
-			return;
-		}
-	}
-	struct wlr_box screen = {0, 0, gpu->width, gpu->height};
-	glBindFramebuffer(GL_FRAMEBUFFER, gpu->blur_fbo);
-	glDisable(GL_BLEND);
-	for (int pass = 0; pass < cfg->passes; pass++) {
-		for (int axis = 0; axis < 2; axis++) {
-			GLuint source = axis ? gpu->blur_texture : gpu->sample_texture;
-			GLuint destination = axis ? gpu->sample_texture : gpu->blur_texture;
-			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, destination, 0);
-			glBindTexture(GL_TEXTURE_2D, source);
-			const float params[4] = {4 + axis, 0, 0, cfg->offset * output->wlr->scale};
-			draw(gpu, &decoration, &screen, &screen, 0, 0, params, NULL, NULL, NULL, region);
-		}
-	}
-	glBindFramebuffer(GL_FRAMEBUFFER, gpu->fbo);
-	glBindTexture(GL_TEXTURE_2D, gpu->sample_texture);
-	glEnable(GL_BLEND);
-}
-
-static void sample_backdrop(struct output *output, const struct wlr_box *bounds,
-		const pixman_region32_t *work, bool blur) {
-	pixman_region32_t copy, visible;
-	pixman_region32_init(&copy);
-	pixman_region32_init(&visible);
-	pixman_region32_intersect_rect(&visible, work, bounds->x, bounds->y, bounds->width, bounds->height);
-	grow(&copy, &visible, blur ? blur_radius(output) : 0);
-	pixman_region32_intersect(&copy, &copy, work);
-	int count;
-	pixman_box32_t *rects = pixman_region32_rectangles(&copy, &count);
-	glBindTexture(GL_TEXTURE_2D, output->gpu.sample_texture);
-	for (int i = 0; i < count; i++) {
-		int x = rects[i].x1, y = rects[i].y1;
-		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, x, y, x, y, rects[i].x2 - x, rects[i].y2 - y);
-	}
-	if (blur) blur_snapshot(output, &copy);
-	pixman_region32_fini(&copy);
-	pixman_region32_fini(&visible);
-}
-
-static void paint_layers(struct output *output, int z, const pixman_region32_t *work) {
+static void paint_layers(struct output *output, int z, const pixman_region32_t *work,
+		struct wlr_render_pass *pass, bool transitions) {
 	struct wlr_scene_node *node;
 	wl_list_for_each(node, &output->server->layers[z]->children, link) {
 		struct layer_surface *surface = node->data;
 		if (!node->enabled || surface->output != output) continue;
 		struct wlr_box box = layer_bounds(output, surface);
-		if (surface->blur && output->server->config.passes && !wlr_box_empty(&box)) {
-			sample_backdrop(output, &box, work, true);
-			const float params[4] = {7, scene_fade_alpha(output, node, monotime()), 0, 0};
+		if (z != ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND && surface->blur &&
+				output->gpu.wallpaper_texture && !wlr_box_empty(&box)) {
+			pixman_region32_t backdrop;
+			layer_blur_region(output, surface, box, &backdrop);
+			pixman_region32_intersect(&backdrop, &backdrop, work);
+			float alpha = scene_fade_alpha(output, &surface->tree->node, monotime());
 			float radius = surface->corner_radius * output->wlr->scale;
-			draw(&output->gpu, &decoration, &box, &box,
-				radius, radius, params, NULL, NULL, NULL, work);
+			const float params[] = {7, alpha, 0, 0};
+			glBindTexture(GL_TEXTURE_2D, output->gpu.wallpaper_texture);
+			draw(&output->gpu, &decoration, &box, &box, radius, radius, params,
+				NULL, NULL, NULL, &backdrop);
+			pixman_region32_fini(&backdrop);
 		}
-		struct layer layer = {.output = output, .work = work};
+		struct layer layer = {.output = output, .pass = pass, .work = work};
 		wlr_scene_node_for_each_buffer(node, surface_buffer, &layer);
 	}
-	struct layer retained = {.output = output, .work = work, .retained = true};
-	for_each_retained_buffer(output, output->server->layer_transitions[z], surface_buffer, &retained);
+	struct layer retained = {.output = output, .pass = pass, .work = work, .retained = true};
+	if (transitions)
+		for_each_retained_buffer(output, output->server->layer_transitions[z], surface_buffer, NULL, &retained);
 }
 
 struct view_clips effects_view_clips(struct output *output, struct view *view, int title) {
@@ -617,7 +789,37 @@ struct view_clips effects_view_clips(struct output *output, struct view *view, i
 	};
 }
 
-static void paint_view(struct output *output, struct view *view, const pixman_region32_t *work) {
+struct retained_outline effects_view_outline(struct output *output, struct view *view,
+		int title, const struct view_clips *clips) {
+	const struct config *cfg = &output->server->config;
+	float scale = output->wlr->scale;
+	int width = decoration_border(cfg);
+	float radius = cfg->corner_radius ? (cfg->corner_radius + width) * scale : 0;
+	struct wlr_box frame = title ? view_box(output, view, title, 0) : clips->body.box;
+	struct retained_outline outline = {
+		.quad = glass_quad(clips, title),
+		.mask = clips->title.box,
+		.top_radius = clips->title.top_radius,
+		.bottom_radius = fminf(radius, (clips->title.box.height - (clips->body.box.y - frame.y)) * .5f),
+		.width = width * scale,
+		.motion = {clips->motion[0], clips->motion[1]},
+	};
+	outline_color(cfg, view->focus_highlight, outline.color);
+	if (title) outline.color[3] = 1;
+	outline.color[3] *= view->alpha;
+	return outline;
+}
+
+static void paint_retained_outline(const struct retained_outline *outline, float alpha, void *data) {
+	struct layer *layer = data;
+	const float params[4] = {8, alpha, outline->width, 0};
+	draw(&layer->output->gpu, &decoration, &outline->quad, &outline->mask,
+		outline->top_radius, outline->bottom_radius, params,
+		outline->color, NULL, outline->motion, layer->work);
+}
+
+static void paint_view(struct output *output, struct view *view, const pixman_region32_t *work,
+		struct wlr_render_pass *pass) {
 	struct gpu_output *gpu = &output->gpu;
 	const struct config *cfg = &output->server->config;
 	float scale = output->wlr->scale;
@@ -632,40 +834,39 @@ static void paint_view(struct output *output, struct view *view, const pixman_re
 	const float *motion = clips.motion;
 	if (glass_view(output, view)) {
 		struct wlr_box shadow = outset(frame, ceil(SHADOW * scale));
-		struct wlr_box coverage = glass_bounds(output, view);
-		sample_backdrop(output, &coverage, work, view->rule.blur >= 0);
-
+		float color[4];
+		outline_color(cfg, view->focus_highlight, color);
+		if (!width) color[3] = 0;
+		else if (title) color[3] = 1;
+		bool glass = gpu->wallpaper_texture && view->rule.blur >= 0;
+		const float glass_params[4] = {glass ? 2 : 8, view->alpha, width * scale, scale};
+		struct wlr_box quad = glass_quad(&clips, title);
+		pixman_region32_t backdrop;
+		view_glass_region(output, view, &clips, quad, &backdrop);
+		pixman_region32_intersect(&backdrop, &backdrop, work);
+		bool visible = pixman_region32_not_empty(&backdrop);
 		const float darkness[4] = {0, 0, 0, .57f * view->alpha};
 		const float shadow_params[4] = {1, 0, 0, scale};
 		if (cfg->shadows)
 			draw(gpu, &decoration, &shadow, &frame,
 				title ? fminf(radius, body.y - frame.y) : radius, fminf(radius, body.height * .5f),
 				shadow_params, darkness, NULL, motion, work);
-		float color[4];
-		outline_color(cfg, view->focus_highlight, color);
-		if (!width) color[3] = 0;
-		else if (title) color[3] = 1;
-		const float glass_params[4] = {2, view->alpha, width * scale, scale};
-		struct wlr_box glass_quad = outset(border, 1);
-		if (title) {
-			/* The title texture fills the frame above the client. */
-			glass_quad.height -= body.y - glass_quad.y;
-			glass_quad.y = body.y;
+		if (visible && (glass || width > 0)) {
+			if (glass) glBindTexture(GL_TEXTURE_2D, gpu->wallpaper_texture);
+			float bottom_radius = fminf(border_radius, (border.height - (body.y - frame.y)) * .5f);
+			draw(gpu, &decoration, &quad, &border, clips.title.top_radius, bottom_radius,
+				glass_params, color, NULL, motion, &backdrop);
 		}
-		float bottom_radius = fminf(border_radius, (border.height - (body.y - frame.y)) * .5f);
-		draw(gpu, &decoration, &glass_quad, &border, clips.title.top_radius, bottom_radius,
-			glass_params, color, NULL, motion, work);
+		pixman_region32_fini(&backdrop);
 	}
 	struct layer layer = {
-		.output = output, .view = view, .work = work, .clips = clips,
+		.output = output, .view = view, .pass = pass, .work = work, .clips = clips,
 	};
 	wlr_scene_node_for_each_buffer(&view->tree->node, surface_buffer, &layer);
 }
 
-static void paint_scene(struct output *output, const pixman_region32_t *work) {
-	struct gpu_output *gpu = &output->gpu;
-	struct wlr_box screen = {0, 0, gpu->width, gpu->height};
-	glBindFramebuffer(GL_FRAMEBUFFER, gpu->fbo);
+static void begin_scene(struct gpu_output *gpu, GLuint target) {
+	glBindFramebuffer(GL_FRAMEBUFFER, target);
 	glViewport(0, 0, gpu->width, gpu->height);
 	glBindBuffer(GL_ARRAY_BUFFER, 0);
 	glActiveTexture(GL_TEXTURE0);
@@ -673,6 +874,12 @@ static void paint_scene(struct output *output, const pixman_region32_t *work) {
 	glDisable(GL_CULL_FACE);
 	glEnable(GL_SCISSOR_TEST);
 	glDisable(GL_BLEND);
+}
+
+static void paint_background(struct output *output, const pixman_region32_t *work,
+		struct wlr_render_pass *pass, bool transitions) {
+	struct gpu_output *gpu = &output->gpu;
+	struct wlr_box screen = {0, 0, gpu->width, gpu->height};
 	float background[4];
 	const struct config *cfg = &output->server->config;
 	background_color(cfg, background);
@@ -681,19 +888,77 @@ static void paint_scene(struct output *output, const pixman_region32_t *work) {
 
 	glEnable(GL_BLEND);
 	glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-	paint_layers(output, ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND, work);
-	paint_layers(output, ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM, work);
+	paint_layers(output, ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND, work, pass, transitions);
+}
+
+static void update_wallpaper_texture(struct output *output) {
+	struct gpu_output *gpu = &output->gpu;
+	const struct config *cfg = &output->server->config;
+	if (!gpu->wallpaper_dirty) return;
+	gpu->wallpaper_dirty = false;
+	glDeleteTextures(1, &gpu->wallpaper_texture);
+	gpu->wallpaper_texture = 0;
+	if (!cfg->passes) return;
+
+	glActiveTexture(GL_TEXTURE0);
+	GLuint wallpaper = make_texture(gpu->width, gpu->height, GL_RGBA);
+	GLuint scratch = make_texture(gpu->width, gpu->height, GL_RGBA);
+	GLuint fbo;
+	glGenFramebuffers(1, &fbo);
+	begin_scene(gpu, fbo);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, scratch, 0);
+	bool complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, wallpaper, 0);
+	complete &= glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+	glBindTexture(GL_TEXTURE_2D, 0);
+	if (complete && wallpaper && scratch) {
+		struct wlr_box screen = {0, 0, gpu->width, gpu->height};
+		pixman_region32_t full;
+		pixman_region32_init_rect(&full, 0, 0, screen.width, screen.height);
+		/* Render only the wallpaper layers and built-in backdrop into the cache. */
+		paint_background(output, &full, NULL, false);
+		glDisable(GL_BLEND);
+		for (int i = 0; i < cfg->passes; i++) {
+			for (int axis = 0; axis < 2; axis++) {
+				glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+					axis ? wallpaper : scratch, 0);
+				glBindTexture(GL_TEXTURE_2D, axis ? scratch : wallpaper);
+				const float params[] = {4 + axis, 0, 0, cfg->offset * output->wlr->scale};
+				draw(gpu, &decoration, &screen, &screen, 0, 0, params, NULL, NULL, NULL, &full);
+			}
+		}
+		pixman_region32_fini(&full);
+	}
+	GLenum error = glGetError();
+	glDeleteFramebuffers(1, &fbo);
+	glDeleteTextures(1, &scratch);
+	if (complete && wallpaper && scratch && error == GL_NO_ERROR) {
+		gpu->wallpaper_texture = wallpaper;
+		wlr_log(WLR_DEBUG, "%s: rebuilt cached wallpaper blur", output->wlr->name);
+	} else {
+		glDeleteTextures(1, &wallpaper);
+		wlr_log(WLR_ERROR, "%s: unable to cache wallpaper blur", output->wlr->name);
+	}
+}
+
+static void paint_scene(struct output *output, GLuint target, const pixman_region32_t *work,
+		struct wlr_render_pass *pass) {
+	struct gpu_output *gpu = &output->gpu;
+	update_wallpaper_texture(output);
+	begin_scene(gpu, target);
+	paint_background(output, work, pass, true);
+	paint_layers(output, ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM, work, pass, true);
 	struct wlr_scene_node *node;
 	wl_list_for_each(node, &output->server->windows->children, link) {
 		struct view *view = node->data;
 		if (node->enabled && (view->output == output || view_is_moving(view))) {
-			paint_view(output, view, work);
+			paint_view(output, view, work, pass);
 		}
 	}
 
-	struct layer retained = {.output = output, .work = work, .retained = true};
-	for_each_retained_buffer(output, output->server->transitions, surface_buffer, &retained);
-	struct layer popups = {.output = output, .work = work};
+	struct layer retained = {.output = output, .pass = pass, .work = work, .retained = true};
+	for_each_retained_buffer(output, output->server->transitions, surface_buffer, paint_retained_outline, &retained);
+	struct layer popups = {.output = output, .pass = pass, .work = work};
 	wlr_scene_node_for_each_buffer(&output->server->x11_popups->node, surface_buffer, &popups);
 
 	struct wlr_scene_rect *indicator = output->server->drop_indicator;
@@ -704,8 +969,8 @@ static void paint_scene(struct output *output, const pixman_region32_t *work) {
 		draw(gpu, &decoration, &marker, &marker, 0, 0, params, indicator->color, NULL, NULL, work);
 	}
 
-	paint_layers(output, ZWLR_LAYER_SHELL_V1_LAYER_TOP, work);
-	paint_layers(output, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, work);
+	paint_layers(output, ZWLR_LAYER_SHELL_V1_LAYER_TOP, work, pass, true);
+	paint_layers(output, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, work, pass, true);
 
 	glDisable(GL_BLEND);
 }
@@ -727,7 +992,7 @@ static void copy_scene(struct gpu_output *gpu, GLuint target, GLuint texture,
 }
 
 static bool ensure_cache(struct gpu_output *gpu) {
-	gpu->cache_texture = make_texture(gpu->width, gpu->height);
+	gpu->cache_texture = make_texture(gpu->width, gpu->height, GL_RGBA);
 	glGenFramebuffers(1, &gpu->cache_fbo);
 	glBindFramebuffer(GL_FRAMEBUFFER, gpu->cache_fbo);
 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gpu->cache_texture, 0);
@@ -752,6 +1017,33 @@ static uint64_t area(const pixman_region32_t *region) {
 	return sum;
 }
 
+static void output_repaint(struct output *output, struct wlr_buffer *buffer,
+		const pixman_region32_t *damage, pixman_region32_t *repaint) {
+	struct wlr_output_cursor *cursor;
+	pixman_region32_t current;
+	pixman_region32_init(&current);
+	wl_list_for_each(cursor, &output->wlr->cursors, link) {
+		if (!cursor->enabled || !cursor->visible || cursor == output->wlr->hardware_cursor ||
+				!cursor->texture) continue;
+		int x = floor(cursor->x - cursor->hotspot_x);
+		int y = floor(cursor->y - cursor->hotspot_y);
+		pixman_region32_union_rect(&current, &current, x, y, cursor->width + 1, cursor->height + 1);
+	}
+	struct wlr_damage_ring *history = &output->gpu.history;
+	wlr_damage_ring_add(history, damage);
+	wlr_damage_ring_add(history, &output->output_damage);
+	if (!pixman_region32_equal(&current, &output->cursor_region)) {
+		wlr_damage_ring_add(history, &output->cursor_region);
+		wlr_damage_ring_add(history, &current);
+		pixman_region32_copy(&output->cursor_region, &current);
+	}
+	wlr_damage_ring_rotate_buffer(history, buffer, repaint);
+	/* Refresh the software cursor together with the scene beneath it. */
+	pixman_region32_union(repaint, repaint, &current);
+	pixman_region32_intersect_rect(repaint, repaint, 0, 0, output->wlr->width, output->wlr->height);
+	pixman_region32_fini(&current);
+}
+
 bool effects_frame(struct output *output) {
 	struct gpu_output *gpu = &output->gpu;
 	struct wlr_output *wlr = output->wlr;
@@ -761,7 +1053,7 @@ bool effects_frame(struct output *output) {
 	}
 	bool resize = gpu->width != wlr->width || gpu->height != wlr->height;
 	if (!resize && !pixman_region32_not_empty(&scene_damage->current) && !wlr->needs_frame &&
-			!output->needs_copy) {
+			!output->needs_copy && !gpu->wallpaper_dirty) {
 		return true;
 	}
 
@@ -773,6 +1065,13 @@ bool effects_frame(struct output *output) {
 			gpu->render_timeline = wlr_drm_syncobj_timeline_create(fd);
 		}
 	}
+	if (output->server->explicit_sync && !gpu->render_timeline) {
+		gpu->failed = true;
+		wlr_damage_ring_add_whole(scene_damage);
+		wlr_log(WLR_ERROR, "%s: shader timeline unavailable, using wlroots scene for explicit sync", wlr->name);
+		return wlr_scene_output_commit(output->scene, NULL);
+	}
+	gpu->client_sync_failed = false;
 	struct wlr_buffer_pass_options options = {0};
 	if (gpu->render_timeline && wlr->backend->features.timeline) {
 		options.signal_timeline = gpu->render_timeline;
@@ -781,6 +1080,13 @@ bool effects_frame(struct output *output) {
 	struct wlr_output_state state;
 	wlr_output_state_init(&state);
 	struct wlr_render_pass *pass = wlr_output_begin_render_pass(wlr, &state, &options);
+	if (!pass && options.signal_timeline && output->server->explicit_sync) {
+		wlr_output_state_finish(&state);
+		gpu->failed = true;
+		wlr_damage_ring_add_whole(scene_damage);
+		wlr_log(WLR_ERROR, "%s: shader render pass unavailable, using wlroots scene for explicit sync", wlr->name);
+		return wlr_scene_output_commit(output->scene, NULL);
+	}
 	if (!pass && options.signal_timeline) {
 		wlr_log(WLR_ERROR, "%s: timeline render pass unavailable, using implicit sync", wlr->name);
 		wlr_drm_syncobj_timeline_unref(gpu->render_timeline);
@@ -796,7 +1102,20 @@ bool effects_frame(struct output *output) {
 	/* The wlroots GLES pass has made its output FBO and EGL context current. */
 	GLint target = 0;
 	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &target);
-	bool ok = target > 0 && init_programs() && ensure_targets(gpu, wlr->width, wlr->height);
+	bool direct = output->server->repaint_mode == DAMAGE_DIRECT && (resize || !gpu->direct_failed);
+	if (direct && target > 0) {
+		GLint red, green, blue, alpha;
+		glGetIntegerv(GL_RED_BITS, &red);
+		glGetIntegerv(GL_GREEN_BITS, &green);
+		glGetIntegerv(GL_BLUE_BITS, &blue);
+		glGetIntegerv(GL_ALPHA_BITS, &alpha);
+		/* Keep the buffered path for formats with different color precision. */
+		direct = red == 8 && green == 8 && blue == 8 && (alpha == 0 || alpha == 8);
+	}
+	bool ok = target > 0 && init_programs();
+	if (ok) configure_targets(gpu, wlr->width, wlr->height);
+	direct &= !gpu->direct_failed;
+	if (ok && !direct) ok = ensure_scene_target(gpu);
 	if (!ok) {
 		glBindFramebuffer(GL_FRAMEBUFFER, target);
 		wlr_render_pass_submit(pass);
@@ -807,54 +1126,92 @@ bool effects_frame(struct output *output) {
 		return wlr_scene_output_commit(output->scene, NULL);
 	}
 
-	pixman_region32_t damage, repaint, work;
+	pixman_region32_t damage, repaint;
 	pixman_region32_init(&damage);
 	pixman_region32_init(&repaint);
-	pixman_region32_init(&work);
 	pixman_region32_intersect_rect(&damage, &scene_damage->current, 0, 0, wlr->width, wlr->height);
-	blur_scene_damage(output, &damage, false);
-	bool want_cache = output->server->repaint_mode == DAMAGE_CACHE;
+	bool partial_cache = output->server->repaint_mode == DAMAGE_CACHE_PARTIAL;
+	bool want_cache = partial_cache || output->server->repaint_mode == DAMAGE_CACHE;
 	bool new_cache = want_cache && !gpu->cache_fbo && !gpu->cache_failed;
 	if (new_cache && !ensure_cache(gpu)) {
 		wlr_log(WLR_ERROR, "%s: scene cache unavailable, using full repaint", wlr->name);
 		gpu->cache_failed = true;
 	}
 	bool cached = want_cache && !gpu->cache_failed;
-	if (resize || new_cache || (want_cache && !cached) ||
+	if (resize || gpu->wallpaper_dirty || new_cache || (want_cache && !cached) ||
 			output->server->repaint_mode == DAMAGE_FULL) {
 		pixman_region32_union_rect(&damage, &damage, 0, 0, wlr->width, wlr->height);
 	}
 	pixman_region32_intersect_rect(&damage, &damage, 0, 0, wlr->width, wlr->height);
 	if (cached) {
-		/* Keep authoritative pixels in our own texture. Swapchain contents
-		 * and old cursors are irrelevant because every output pixel is copied. */
+		/* Keep the authoritative scene free of software cursors. */
 		if (pixman_region32_not_empty(&damage)) {
-			dependencies(output, &work, &damage);
-			paint_scene(output, &work);
+			paint_scene(output, gpu->fbo, &damage, NULL);
 			copy_scene(gpu, gpu->cache_fbo, gpu->scene_texture, &damage);
 		}
-		pixman_region32_union_rect(&repaint, &repaint, 0, 0, wlr->width, wlr->height);
+		if (partial_cache)
+			output_repaint(output, state.buffer, &damage, &repaint);
+		else
+			pixman_region32_union_rect(&repaint, &repaint, 0, 0, wlr->width, wlr->height);
 		copy_scene(gpu, target, gpu->cache_texture, &repaint);
 	} else {
-		wlr_damage_ring_add(&gpu->history, &damage);
-		wlr_damage_ring_rotate_buffer(&gpu->history, state.buffer, &repaint);
-		pixman_region32_intersect_rect(&repaint, &repaint, 0, 0, wlr->width, wlr->height);
-		dependencies(output, &work, &repaint);
-		paint_scene(output, &work);
-		copy_scene(gpu, target, gpu->scene_texture, &repaint);
-		wlr_output_state_set_damage(&state, &damage);
+		output_repaint(output, state.buffer, &damage, &repaint);
+		if (direct && pixman_region32_not_empty(&repaint))
+			paint_scene(output, target, &repaint, pass);
+		if (direct && glGetError() != GL_NO_ERROR) {
+			direct = false;
+			gpu->direct_failed = true;
+			/* A failed direct frame may have already touched the output. */
+			pixman_region32_union_rect(&repaint, &repaint, 0, 0, gpu->width, gpu->height);
+			pixman_region32_copy(&damage, &repaint);
+			wlr_damage_ring_add_whole(&gpu->history);
+			wlr_log(WLR_ERROR, "%s: direct GLES painting failed, using the scene texture", wlr->name);
+		}
+		if (!direct) {
+			ok = ok && ensure_scene_target(gpu);
+			if (ok) {
+				paint_scene(output, gpu->fbo, &repaint, NULL);
+				copy_scene(gpu, target, gpu->scene_texture, &repaint);
+			}
+		}
+		/* Include output-local cursor damage in the display commit as well. */
+		wlr_output_state_set_damage(&state, &repaint);
 	}
-	wlr_output_add_software_cursors_to_render_pass(wlr, pass, &repaint);
+	glBindFramebuffer(GL_FRAMEBUFFER, target);
+	glDisable(GL_SCISSOR_TEST);
+	if (ok) wlr_output_add_software_cursors_to_render_pass(wlr, pass, &repaint);
 	pixman_region32_clear(&scene_damage->current);
 	output->needs_copy = false;
+	pixman_region32_clear(&output->output_damage);
 	if (options.signal_timeline) {
 		wlr_output_state_set_wait_timeline(&state, options.signal_timeline, options.signal_point);
 	}
 	bool rendered = wlr_render_pass_submit(pass);
+	if (!rendered && options.signal_timeline && output->server->explicit_sync) {
+		/* The renderer could not publish the fence promised to client surfaces.
+		 * Drain our reads before signalling the point used for their release. */
+		EGLDisplay display;
+		if (current(output->server, &display)) {
+			glFinish();
+			wlr_drm_syncobj_timeline_signal(options.signal_timeline, options.signal_point);
+			eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+		}
+	}
+	if (!ok || gpu->client_sync_failed || (!rendered && output->server->explicit_sync)) {
+		wlr_output_state_finish(&state);
+		gpu->failed = true;
+		wlr_damage_ring_add_whole(scene_damage);
+		wlr_log(WLR_ERROR, "%s: shader frame failed, using the wlroots scene renderer", wlr->name);
+		pixman_region32_fini(&repaint);
+		pixman_region32_fini(&damage);
+		return wlr_scene_output_commit(output->scene, NULL);
+	}
 	ok = rendered && wlr_output_commit_state(wlr, &state);
 	if (!ok) {
 		if (options.signal_timeline) {
-			wlr_log(WLR_ERROR, "%s: timeline frame failed, retrying with implicit sync", wlr->name);
+			gpu->failed = output->server->explicit_sync;
+			wlr_log(WLR_ERROR, "%s: timeline commit failed, retrying with %s", wlr->name,
+				gpu->failed ? "the wlroots scene" : "implicit sync");
 			wlr_drm_syncobj_timeline_unref(gpu->render_timeline);
 			gpu->render_timeline = NULL;
 			wlr_output_schedule_frame(wlr);
@@ -866,15 +1223,18 @@ bool effects_frame(struct output *output) {
 		wlr_log(WLR_INFO, "%s: output fence synchronization enabled", wlr->name);
 	}
 	if (ok && cached && !gpu->logged_cached_mode) {
-		wlr_log(WLR_INFO, "%s: cached GLES rendering with independent cursor updates", wlr->name);
+		wlr_log(WLR_INFO, "%s: cached GLES rendering with %s output copies", wlr->name,
+			partial_cache ? "damage-tracked" : "full");
 		gpu->logged_cached_mode = true;
 	}
-	if (ok && output->server->trace_damage) {
-		wlr_log(WLR_DEBUG, "%s: scene-damage=%llu output-copy=%llu scene-work=%llu pixels", wlr->name,
-			(unsigned long long)area(&damage), (unsigned long long)area(&repaint),
-			(unsigned long long)area(&work));
+	if (ok && direct && !gpu->logged_direct_mode) {
+		wlr_log(WLR_INFO, "%s: GLES direct to output with tracked damage", wlr->name);
+		gpu->logged_direct_mode = true;
 	}
-	pixman_region32_fini(&work);
+	if (ok && output->server->trace_damage) {
+		wlr_log(WLR_DEBUG, "%s: scene-damage=%llu output-repaint=%llu pixels (%s)", wlr->name,
+			(unsigned long long)area(&damage), (unsigned long long)area(&repaint), direct ? "direct" : cached && partial_cache ? "partial cache" : "buffered");
+	}
 	pixman_region32_fini(&repaint);
 	pixman_region32_fini(&damage);
 	wlr_output_state_finish(&state);

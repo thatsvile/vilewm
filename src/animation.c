@@ -13,6 +13,7 @@ struct scene_fade {
 	struct wlr_scene_node *node;
 	double started;
 	bool outgoing;
+	struct retained_outline outline;
 };
 
 struct retained_buffer {
@@ -40,7 +41,8 @@ float animated_view_opacity(struct view *view, double now) {
 		view->opacity_started = 0;
 		return target;
 	}
-	return view->opacity_from + (target - view->opacity_from) * progress * (3 - 2 * progress);
+	double eased = progress * progress * (3 - 2 * progress);
+	return (1 - eased) * view->opacity_from + eased * target;
 }
 
 static void destroy_retained_buffer(struct wl_listener *listener, void *data) {
@@ -58,6 +60,28 @@ static bool ignore_input(struct wlr_scene_buffer *buffer, double *x, double *y) 
 	return false;
 }
 
+static void retain_rect(struct wlr_scene_tree *tree, struct wlr_scene_node *node) {
+	struct wlr_scene_rect *source = wlr_scene_rect_from_node(node);
+	struct retained_buffer *retained = calloc(1, sizeof(*retained));
+	if (!retained) return;
+	struct wlr_buffer *pixel = scene_color_buffer(source->color);
+	struct wlr_scene_buffer *copy = pixel ? wlr_scene_buffer_create(tree, pixel) : NULL;
+	if (pixel) wlr_buffer_drop(pixel);
+	if (!copy) {
+		free(retained);
+		return;
+	}
+	/* The shader path draws its own retained outline. This buffer is for the scene. */
+	retained->opacity = 1;
+	copy->node.data = retained;
+	copy->point_accepts_input = ignore_input;
+	LISTEN(&copy->node.events.destroy, retained->destroy, destroy_retained_buffer);
+	wlr_scene_buffer_set_dest_size(copy, source->width, source->height);
+	int x, y;
+	wlr_scene_node_coords(node, &x, &y);
+	wlr_scene_node_set_position(&copy->node, x, y);
+}
+
 static void retain_node(struct output *output, struct wlr_scene_tree *tree,
 		struct wlr_scene_node *node, struct wlr_scene_node *unmapped,
 		struct view *view, const struct view_clips *clips) {
@@ -66,6 +90,10 @@ static void retain_node(struct output *output, struct wlr_scene_tree *tree,
 		struct wlr_scene_node *child;
 		wl_list_for_each(child, &wlr_scene_tree_from_node(node)->children, link)
 			retain_node(output, tree, child, unmapped, view, clips);
+		return;
+	}
+	if (node->type == WLR_SCENE_NODE_RECT) {
+		retain_rect(tree, node);
 		return;
 	}
 	if (node->type != WLR_SCENE_NODE_BUFFER) return;
@@ -138,16 +166,16 @@ static void scene_fade_opacity(struct wlr_scene_buffer *buffer, int x, int y, vo
 	wlr_scene_buffer_set_opacity(buffer, fade->alpha * (retained ? retained->opacity : 1));
 }
 
-static bool start_scene_fade(struct output *output, struct wlr_scene_node *node, bool outgoing) {
+static struct scene_fade *start_scene_fade(struct output *output, struct wlr_scene_node *node, bool outgoing) {
 	struct scene_fade *fade = calloc(1, sizeof(*fade));
-	if (!fade) return false;
+	if (!fade) return NULL;
 	fade->node = node;
 	fade->started = monotime();
 	fade->outgoing = outgoing;
 	wl_list_insert(output->scene_fades.prev, &fade->link);
 	LISTEN(&node->events.destroy, fade->destroy, scene_fade_destroy);
 	wlr_output_schedule_frame(output->wlr);
-	return true;
+	return fade;
 }
 
 void fade_scene_in(struct output *output, struct wlr_scene_node *node) {
@@ -185,14 +213,23 @@ static void fade_out(struct output *output, struct wlr_scene_node *node,
 	if (!tree) return;
 	struct view_clips clips;
 	bool clip_view = view && server->effects;
+	int title = 0;
 	if (clip_view) {
-		int title = titlebar_height(view);
+		title = titlebar_height(view);
 		if (view->titlebar && node == &view->titlebar->node)
 			title = view->title_height - decoration_border(&server->config);
 		clips = effects_view_clips(output, view, title);
 	}
 	retain_node(output, tree, node, unmapped, view, clip_view ? &clips : NULL);
-	if (wl_list_empty(&tree->children) || !start_scene_fade(output, &tree->node, true))
+	struct retained_outline outline = {0};
+	if (clip_view && node == &view->tree->node && !view->fullscreened)
+		outline = effects_view_outline(output, view, title, &clips);
+	struct scene_fade *fade = NULL;
+	if (!wl_list_empty(&tree->children) || outline.width > 0)
+		fade = start_scene_fade(output, &tree->node, true);
+	if (fade)
+		fade->outline = outline;
+	else
 		wlr_scene_node_destroy(&tree->node);
 }
 
@@ -233,6 +270,12 @@ bool animate_scene_fades(struct output *output, double now) {
 	struct scene_fade *fade, *next;
 	wl_list_for_each_safe(fade, next, &output->scene_fades, link) {
 		double p = scene_fade_progress(output, fade, now);
+		if (fade->outline.width > 0) {
+			struct wlr_box box = fade->outline.quad;
+			box.x += fade->outline.motion[0];
+			box.y += fade->outline.motion[1];
+			wlr_damage_ring_add_box(&output->scene->damage_ring, &box);
+		}
 		if (fade->outgoing && p == 1) {
 			wlr_scene_node_destroy(fade->node);
 			continue;
@@ -249,11 +292,15 @@ bool animate_scene_fades(struct output *output, double now) {
 }
 
 void for_each_retained_buffer(struct output *output, struct wlr_scene_tree *parent,
-		wlr_scene_buffer_iterator_func_t iterator, void *data) {
+		wlr_scene_buffer_iterator_func_t iterator,
+		void (*outline)(const struct retained_outline *, float, void *), void *data) {
+	double now = monotime();
 	struct scene_fade *fade;
 	wl_list_for_each(fade, &output->scene_fades, link) {
-		if (fade->outgoing && fade->node->parent == parent)
-			wlr_scene_node_for_each_buffer(fade->node, iterator, data);
+		if (!fade->outgoing || fade->node->parent != parent) continue;
+		if (outline && fade->outline.width > 0)
+			outline(&fade->outline, scene_fade_value(true, scene_fade_progress(output, fade, now)), data);
+		wlr_scene_node_for_each_buffer(fade->node, iterator, data);
 	}
 }
 

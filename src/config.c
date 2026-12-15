@@ -158,6 +158,8 @@ static bool setting(struct config *cfg, struct monitor_config *m, const char *se
 	NUM("input", "repeat-delay", repeat_delay, 0, 3000, true)
 	NUM("input", "hover-offscreen-limit", hover_offscreen_limit, 0, 100, true)
 	FLAG("appearance", "shadows", shadows)
+	FLAG("session", "shader-effects", shader_effects)
+	FLAG("session", "desktop-portals", desktop_portals)
 	FLAG("layout", "center-single", center_single)
 	FLAG("input", "touchpad", touchpad)
 	FLAG("input", "focus-follows-mouse", focus_follows_mouse)

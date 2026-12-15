@@ -73,6 +73,8 @@ struct layer_surface *layer_at_node(struct server *server, struct wlr_scene_node
 	return NULL;
 }
 
+static void wallpaper_changed(struct layer_surface *layer);
+
 void arrange_layers(struct output *output) {
 	struct server *server = output->server;
 	struct wlr_box full, usable;
@@ -88,7 +90,10 @@ void arrange_layers(struct output *output) {
 				bool reserves = layer->mapped && layer->wlr->current.exclusive_zone > 0;
 				if (reserves != (bool)exclusive) continue;
 				struct wlr_box area = usable;
+				int x = layer->scene->tree->node.x, y = layer->scene->tree->node.y;
 				wlr_scene_layer_surface_v1_configure(layer->scene, &full, &area);
+				if (x != layer->scene->tree->node.x || y != layer->scene->tree->node.y)
+					wallpaper_changed(layer);
 				if (reserves) usable = area;
 			}
 		}
@@ -138,10 +143,25 @@ static void layer_changed(struct layer_surface *layer) {
 		update_pointer(output->server, (uint32_t)(uint64_t)(monotime() * 1000));
 }
 
+static void wallpaper_changed(struct layer_surface *layer) {
+	struct output *output = layer->output;
+	if (output->closing || !output->server->effects || !output->server->config.passes)
+		return;
+	if (layer->tree->node.parent == output->server->layers[ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND] ||
+			layer->wlr->current.layer == ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND) {
+		output->gpu.wallpaper_dirty = true;
+		wlr_output_schedule_frame(output->wlr);
+	}
+}
+
 static void layer_commit(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct layer_surface *layer = wl_container_of(listener, layer, commit);
-	struct server *server = layer->output->server;
+	struct output *output = layer->output;
+	struct server *server = output->server;
+	if (layer->wlr->initial_commit || layer->wlr->current.committed ||
+			pixman_region32_not_empty(&layer->wlr->surface->buffer_damage))
+		wallpaper_changed(layer);
 	if (layer->wlr->initial_commit || layer->wlr->current.committed) {
 		wlr_scene_node_reparent(&layer->tree->node, server->layers[layer->wlr->current.layer]);
 		layer_changed(layer);
@@ -152,6 +172,7 @@ static void layer_map(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct layer_surface *layer = wl_container_of(listener, layer, map);
 	layer->mapped = true;
+	wallpaper_changed(layer);
 	layer_changed(layer);
 }
 
@@ -159,6 +180,7 @@ static void layer_unmap(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct layer_surface *layer = wl_container_of(listener, layer, unmap);
 	layer->mapped = false;
+	wallpaper_changed(layer);
 	layer_changed(layer);
 }
 
@@ -172,6 +194,7 @@ static void layer_destroy(struct wl_listener *listener, void *data) {
 	wl_list_remove(&layer->unmap.link);
 	wl_list_remove(&layer->popup.link);
 	wl_list_remove(&layer->destroy.link);
+	wallpaper_changed(layer);
 	wlr_scene_node_destroy(&layer->tree->node);
 	if (output) {
 		struct server *server = output->server;
@@ -235,7 +258,8 @@ static void new_layer(struct wl_listener *listener, void *data) {
 	if (layer->tree) {
 		LISTEN(&wlr->surface->events.unmap, layer->unmap, layer_unmap);
 		layer->scene = wlr_scene_layer_surface_v1_create(layer->tree, wlr);
-		if (!layer->scene) wl_list_remove(&layer->unmap.link);
+		if (!layer->scene)
+			wl_list_remove(&layer->unmap.link);
 	}
 	if (!layer->scene) {
 		if (layer->tree) wlr_scene_node_destroy(&layer->tree->node);

@@ -41,7 +41,7 @@ struct config {
 	int passes, inner_gap, outer_gap, strut, border, corner_radius, cursor_size, repeat_rate, repeat_delay, monitor_count, key_count;
 	float offset, opacity, tile_width;
 	float active[3], inactive[3], background[3];
-	bool has_background;
+	bool has_background, shader_effects;
 	enum decoration_mode decorations;
 	int title_height, title_padding, title_font_size;
 	char title_font[128];
@@ -54,6 +54,7 @@ struct config {
 	struct monitor_config monitors[16];
 	struct key_config keys[128];
 	char startup[512];
+	bool desktop_portals;
 	struct window_rule window_rules[32];
 	struct layer_rule layer_rules[32];
 	int window_rule_count, layer_rule_count;

@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <wlr/types/wlr_data_control_v1.h>
 #include <wlr/types/wlr_screencopy_v1.h>
+#include <wlr/types/wlr_linux_drm_syncobj_v1.h>
 
 #include <signal.h>
 #include <spawn.h>
@@ -60,6 +61,33 @@ void spawn(const char *command) {
 }
 
 extern char **environ;
+
+static bool run_session_tool(char *const argv[]) {
+	pid_t pid;
+	int error = posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ);
+	if (error) {
+		wlr_log(WLR_ERROR, "Cannot run %s: %s", argv[0], strerror(error));
+		return false;
+	}
+	int status;
+	pid_t result;
+	do {
+		result = waitpid(pid, &status, 0);
+	} while (result < 0 && errno == EINTR);
+	if (result == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0) return true;
+	wlr_log(WLR_ERROR, "%s failed while configuring the desktop session", argv[0]);
+	return false;
+}
+
+static bool start_desktop_portals(void) {
+	char *const import[] = {"dbus-update-activation-environment", "--systemd",
+		"WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE", "DISPLAY", "XCURSOR_SIZE", NULL};
+	char *const start[] = {"systemctl", "--user", "start", "vilewm-session.target", NULL};
+	char *const refresh[] = {"systemctl", "--user", "--no-block", "try-restart", "xdg-desktop-portal.service", NULL};
+	if (!run_session_tool(import) || !run_session_tool(start)) return false;
+	run_session_tool(refresh);
+	return true;
+}
 
 static pid_t start_session_command(const char *command) {
 	posix_spawnattr_t attr;
@@ -146,12 +174,18 @@ static void frame(struct wl_listener *listener, void *data) {
 		wlr_seat_pointer_notify_frame(server->seat);
 	}
 	bool use_effects = output->server->effects &&
-		output->server->repaint_mode != SCENE_REFERENCE &&
-		output->wlr->transform == WL_OUTPUT_TRANSFORM_NORMAL;
+		output->wlr->transform == WL_OUTPUT_TRANSFORM_NORMAL &&
+		effects_output_needs_pass(output);
 	if (use_effects != output->used_effects) {
 		wlr_damage_ring_add_whole(&output->scene->damage_ring);
 		wlr_damage_ring_add_whole(&output->gpu.history);
 		output->used_effects = use_effects;
+		if (!use_effects) {
+			pixman_region32_clear(&output->output_damage);
+			output->needs_copy = false;
+		}
+		wlr_log(WLR_DEBUG, "%s: %s", output->wlr->name,
+			use_effects ? "wlroots pass with VileWM effects" : "wlroots scene");
 	}
 	bool ok = use_effects ? effects_frame(output) : wlr_scene_output_commit(output->scene, NULL);
 	if (ok) {
@@ -170,8 +204,10 @@ static void frame(struct wl_listener *listener, void *data) {
 static void before_output_damage(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct output *output = wl_container_of(listener, output, before_output_damage);
-	if (output->scene && output->server->effects &&
-			output->server->repaint_mode == DAMAGE_CACHE && !output->gpu.failed &&
+	if (output->scene && output->used_effects &&
+			(output->server->repaint_mode == DAMAGE_DIRECT ||
+			 output->server->repaint_mode == DAMAGE_CACHE ||
+			 output->server->repaint_mode == DAMAGE_CACHE_PARTIAL) && !output->gpu.failed &&
 			output->wlr->transform == WL_OUTPUT_TRANSFORM_NORMAL) {
 		pixman_region32_copy(&output->saved_scene_damage, &output->scene->damage_ring.current);
 		output->separating_output_damage = true;
@@ -179,11 +215,12 @@ static void before_output_damage(struct wl_listener *listener, void *data) {
 }
 
 static void after_output_damage(struct wl_listener *listener, void *data) {
-	(void)data;
+	const struct wlr_output_event_damage *event = data;
 	struct output *output = wl_container_of(listener, output, after_output_damage);
 	if (output->separating_output_damage) {
 		pixman_region32_copy(&output->scene->damage_ring.current, &output->saved_scene_damage);
 		output->separating_output_damage = false;
+		pixman_region32_union(&output->output_damage, &output->output_damage, event->damage);
 		output->needs_copy = true;
 	}
 }
@@ -201,6 +238,8 @@ static void destroy_output(struct wl_listener *listener, void *data) {
 	wl_list_remove(&output->before_output_damage.link);
 	wl_list_remove(&output->after_output_damage.link);
 	pixman_region32_fini(&output->saved_scene_damage);
+	pixman_region32_fini(&output->output_damage);
+	pixman_region32_fini(&output->cursor_region);
 	struct output *next = wl_list_empty(&server->outputs) ? NULL :
 		wl_container_of(server->outputs.next, next, link);
 	if (server->workspace_output == output) server->workspace_output = next;
@@ -220,6 +259,8 @@ static void destroy_output(struct wl_listener *listener, void *data) {
 		}
 	}
 	effects_finish(output);
+	if (output->backdrop)
+		wlr_scene_node_destroy(&output->backdrop->node);
 	if (output->background) {
 		wlr_scene_node_destroy(&output->background->node);
 	}
@@ -244,6 +285,7 @@ static void layout_change(struct wl_listener *listener, void *data) {
 	struct output *output;
 	wl_list_for_each(output, &server->outputs, link) {
 		if (wlr_output_layout_get(server->layout, output->wlr)) {
+			output->gpu.wallpaper_dirty = true;
 			arrange_layers(output);
 			layout_output(output);
 		}
@@ -254,6 +296,7 @@ static void request_state(struct wl_listener *listener, void *data) {
 	struct output *output = wl_container_of(listener, output, request_state);
 	struct wlr_output_event_request_state *event = data;
 	if (wlr_output_commit_state(output->wlr, event->state)) {
+		output->gpu.wallpaper_dirty = true;
 		arrange_layers(output);
 		layout_output(output);
 		wlr_damage_ring_add_whole(&output->scene->damage_ring);
@@ -323,6 +366,8 @@ static void new_output(struct wl_listener *listener, void *data) {
 		return;
 	}
 	pixman_region32_init(&output->saved_scene_damage);
+	pixman_region32_init(&output->output_damage);
+	pixman_region32_init(&output->cursor_region);
 	LISTEN(&wlr->events.damage, output->before_output_damage, before_output_damage);
 	output->scene = wlr_scene_output_create(server->scene, wlr);
 	LISTEN(&wlr->events.damage, output->after_output_damage, after_output_damage);
@@ -339,6 +384,8 @@ static void new_output(struct wl_listener *listener, void *data) {
 		wl_list_remove(&output->before_output_damage.link);
 		wl_list_remove(&output->after_output_damage.link);
 		pixman_region32_fini(&output->saved_scene_damage);
+		pixman_region32_fini(&output->output_damage);
+		pixman_region32_fini(&output->cursor_region);
 		workspace_finish(output);
 		free(output);
 		return;
@@ -347,6 +394,8 @@ static void new_output(struct wl_listener *listener, void *data) {
 	float color[4];
 	background_color(&server->config, color);
 	output->background = wlr_scene_rect_create(server->backgrounds, 1, 1, color);
+	if (!server->effects)
+		output->backdrop = wlr_scene_buffer_create(server->backgrounds, NULL);
 	wlr_damage_ring_init(&output->gpu.history);
 	wl_list_insert(server->outputs.prev, &output->link);
 	LISTEN(&wlr->events.frame, output->frame, frame);
@@ -379,6 +428,14 @@ void cycle_repaint_mode(struct server *server) {
 	}
 	const char *mode = NULL;
 	switch (server->repaint_mode) {
+	case DAMAGE_DIRECT:
+		server->repaint_mode = DAMAGE_CACHE;
+		mode = "GLES cached scene with full output copy";
+		break;
+	case DAMAGE_CACHE_PARTIAL:
+		server->repaint_mode = DAMAGE_DIRECT;
+		mode = "GLES direct to output with tracked damage";
+		break;
 	case DAMAGE_CACHE:
 		server->repaint_mode = DAMAGE_FULL;
 		mode = "GLES full repaint";
@@ -392,14 +449,15 @@ void cycle_repaint_mode(struct server *server) {
 		mode = "GLES tracked damage with swapchain reuse";
 		break;
 	case DAMAGE_NORMAL:
-		server->repaint_mode = DAMAGE_CACHE;
-		mode = "GLES cached scene with full output copy";
+		server->repaint_mode = DAMAGE_CACHE_PARTIAL;
+		mode = "GLES cached scene with damage-tracked output copy";
 		break;
 	}
 	wlr_log(WLR_INFO, "Flicker diagnostic: %s", mode);
 	struct output *output;
 	wl_list_for_each(output, &server->outputs, link) {
 		wlr_damage_ring_add_whole(&output->scene->damage_ring);
+		wlr_damage_ring_add_whole(&output->gpu.history);
 		wlr_output_schedule_frame(output->wlr);
 	}
 }
@@ -442,6 +500,13 @@ static int reload_config(void *data) {
 		return 0;
 	}
 
+	if (next.desktop_portals != server->config.desktop_portals)
+		wlr_log(WLR_INFO, "%s", "The desktop-portals setting applies at the next launch");
+	if (next.shader_effects != server->config.shader_effects)
+		wlr_log(WLR_INFO, "%s", "The shader-effects setting applies at the next launch");
+	bool wallpaper_changed = next.passes != server->config.passes ||
+		next.offset != server->config.offset || next.has_background != server->config.has_background ||
+		memcmp(next.background, server->config.background, sizeof(next.background)) != 0;
 	server->config = next;
 	struct view *view;
 	wl_list_for_each(view, &server->views, link) refresh_view_config(view);
@@ -449,6 +514,7 @@ static int reload_config(void *data) {
 	wl_list_for_each(layer, &server->layer_surfaces, link) refresh_layer_rule(layer);
 	struct output *output;
 	wl_list_for_each(output, &server->outputs, link) {
+		output->gpu.wallpaper_dirty |= wallpaper_changed;
 		layout_output(output);
 		wlr_damage_ring_add_whole(&output->scene->damage_ring);
 		wlr_output_schedule_frame(output->wlr);
@@ -461,7 +527,7 @@ static int reload_config(void *data) {
 int main(int argc, char **argv) {
 	const char *startup = NULL, *config_path = NULL;
 	bool check_config = false;
-	bool disable_effects = false;
+	enum { EFFECTS_FROM_CONFIG, EFFECTS_OFF, EFFECTS_ON } effects_option = EFFECTS_FROM_CONFIG;
 	bool debug = false;
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--config") && i + 1 < argc) {
@@ -469,22 +535,26 @@ int main(int argc, char **argv) {
 		} else if (!strcmp(argv[i], "--check-config")) {
 			check_config = true;
 		} else if (!strcmp(argv[i], "--no-effects")) {
-			disable_effects = true;
+			effects_option = EFFECTS_OFF;
+		} else if (!strcmp(argv[i], "--shader-effects")) {
+			effects_option = EFFECTS_ON;
 		} else if (!strcmp(argv[i], "--debug")) {
 			debug = true;
 		} else if (!strcmp(argv[i], "-s") && i + 1 < argc) {
 			startup = argv[++i];
 		} else {
-			fprintf(stderr, "Usage: %s [-s command] [--config PATH] [--check-config] [--no-effects] [--debug]\n", argv[0]);
+			fprintf(stderr, "Usage: %s [-s command] [--config PATH] [--check-config] [--shader-effects | --no-effects] [--debug]\n", argv[0]);
 			return strcmp(argv[i], "--help") != 0;
 		}
 	}
 
-	/* Keep cursor visibility synchronized with the composited frame by default. */
-	setenv("WLR_NO_HARDWARE_CURSORS", "1", 0);
 	wlr_log_init(debug ? WLR_DEBUG : WLR_INFO, NULL);
 
-	struct server server = {.trace_damage = debug, .terminal = getenv("VILEWM_TERMINAL")};
+	struct server server = {
+		.repaint_mode = DAMAGE_DIRECT,
+		.trace_damage = debug,
+		.terminal = getenv("VILEWM_TERMINAL"),
+	};
 	config_defaults(&server.config);
 	bool required = config_path != NULL;
 	char *default_path = NULL;
@@ -526,6 +596,7 @@ int main(int argc, char **argv) {
 	struct wl_event_loop *loop = wl_display_get_event_loop(server.display);
 	int status = EXIT_FAILURE;
 	pid_t startup_pid = -1;
+	bool desktop_portals_started = false;
 	struct wl_event_source *sigint = NULL, *sigterm = NULL;
 	server.backend = wlr_backend_autocreate(loop, NULL);
 	if (!server.backend) {
@@ -535,11 +606,19 @@ int main(int argc, char **argv) {
 	if (!server.renderer || !wlr_renderer_init_wl_display(server.renderer, server.display)) {
 		goto cleanup;
 	}
-	server.effects = !disable_effects && wlr_renderer_is_gles2(server.renderer);
+	bool shader_effects = effects_option == EFFECTS_ON ||
+		(effects_option == EFFECTS_FROM_CONFIG && server.config.shader_effects);
+	server.effects = shader_effects && wlr_renderer_is_gles2(server.renderer);
+	if (shader_effects && !server.effects)
+		wlr_log(WLR_INFO, "%s", "Shader effects require GLES2. Using the wlroots scene renderer.");
 	server.allocator = wlr_allocator_autocreate(server.backend, server.renderer);
 	if (!server.allocator) {
 		goto cleanup;
 	}
+	int render_fd = wlr_renderer_get_drm_fd(server.renderer);
+	if (render_fd >= 0 && server.renderer->features.timeline && server.backend->features.timeline)
+		server.explicit_sync = wlr_linux_drm_syncobj_manager_v1_create(server.display, 1, render_fd) != NULL;
+	wlr_log(WLR_INFO, "Client explicit sync %s", server.explicit_sync ? "enabled" : "unavailable");
 	struct wlr_compositor *compositor = wlr_compositor_create(server.display, 6, server.renderer);
 	if (!compositor) goto cleanup;
 	wlr_subcompositor_create(server.display);
@@ -547,7 +626,7 @@ int main(int argc, char **argv) {
 	wlr_primary_selection_v1_device_manager_create(server.display);
 	/* VileShot uses these wlroots protocols for capture and clipboard ownership. */
 	if (!wlr_screencopy_manager_v1_create(server.display) ||
-			!wlr_data_control_manager_v1_create(server.display)) goto cleanup;
+			!wlr_data_control_manager_v1_create(server.display) || !setup_capture(&server)) goto cleanup;
 	wlr_viewporter_create(server.display);
 	server.relative_pointer = wlr_relative_pointer_manager_v1_create(server.display);
 	server.pointer_constraints = wlr_pointer_constraints_v1_create(server.display);
@@ -579,6 +658,9 @@ int main(int argc, char **argv) {
 	LISTEN(&server.backend->events.new_output, server.new_output, new_output);
 	LISTEN(&server.layout->events.change, server.layout_change, layout_change);
 	setup_shell(&server);
+	char cursor_size[16];
+	snprintf(cursor_size, sizeof(cursor_size), "%d", server.config.cursor_size);
+	setenv("XCURSOR_SIZE", cursor_size, 1);
 	setup_input(&server);
 	if (!setup_decorations(&server)) goto cleanup;
 
@@ -595,6 +677,7 @@ int main(int argc, char **argv) {
 	sigterm = wl_event_loop_add_signal(loop, SIGTERM, terminate, server.display);
 	wlr_log(WLR_INFO, "Wayland socket %s, shader effects %s", socket,
 		server.effects ? "enabled" : "disabled (wlroots scene renderer)");
+	if (server.config.desktop_portals) desktop_portals_started = start_desktop_portals();
 	if (!startup && *server.config.startup) startup = server.config.startup;
 	if (startup) startup_pid = start_session_command(startup);
 	if (reload.path) {
@@ -607,6 +690,10 @@ int main(int argc, char **argv) {
 
 cleanup:
 	stop_session_command(startup_pid);
+	if (desktop_portals_started) {
+		char *const stop[] = {"systemctl", "--user", "stop", "vilewm-session.target", NULL};
+		run_session_tool(stop);
+	}
 	if (reload.timer) wl_event_source_remove(reload.timer);
 	config_files_finish(&reload.files);
 	free(default_path);
@@ -624,6 +711,7 @@ cleanup:
 	}
 	if (server.grab_resize_timer) wl_event_source_remove(server.grab_resize_timer);
 	wl_display_destroy_clients(server.display);
+	if (server.capture_request.notify) wl_list_remove(&server.capture_request.link);
 	if (server.new_decoration.notify) wl_list_remove(&server.new_decoration.link);
 	if (server.new_layer.notify) wl_list_remove(&server.new_layer.link);
 	if (server.new_output.notify) {
@@ -639,6 +727,7 @@ cleanup:
 		wl_list_remove(&server.pointer_frame.link);
 		wl_list_remove(&server.swipe.link);
 		wl_list_remove(&server.cursor_request.link);
+		if (server.cursor_shape_request.notify) wl_list_remove(&server.cursor_shape_request.link);
 		wl_list_remove(&server.pointer_focus.link);
 		wl_list_remove(&server.new_constraint.link);
 		wl_list_remove(&server.constraint_keyboard_focus.link);

@@ -10,14 +10,14 @@
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_xdg_decoration_v1.h>
 
-struct title_buffer {
+struct image_buffer {
 	struct wlr_buffer base;
 	cairo_surface_t *image;
 };
 
-static bool title_buffer_access(struct wlr_buffer *buffer, uint32_t flags,
+static bool image_buffer_access(struct wlr_buffer *buffer, uint32_t flags,
 		void **data, uint32_t *format, size_t *stride) {
-	struct title_buffer *title = wl_container_of(buffer, title, base);
+	struct image_buffer *title = wl_container_of(buffer, title, base);
 	if (flags & WLR_BUFFER_DATA_PTR_ACCESS_WRITE) return false;
 	*data = cairo_image_surface_get_data(title->image);
 	*format = DRM_FORMAT_ARGB8888;
@@ -25,21 +25,105 @@ static bool title_buffer_access(struct wlr_buffer *buffer, uint32_t flags,
 	return true;
 }
 
-static void title_buffer_end_access(struct wlr_buffer *buffer) {
+static void image_buffer_end_access(struct wlr_buffer *buffer) {
 	(void)buffer;
 }
 
-static void title_buffer_destroy(struct wlr_buffer *buffer) {
-	struct title_buffer *title = wl_container_of(buffer, title, base);
+static void image_buffer_destroy(struct wlr_buffer *buffer) {
+	struct image_buffer *title = wl_container_of(buffer, title, base);
 	cairo_surface_destroy(title->image);
 	free(title);
 }
 
-static const struct wlr_buffer_impl title_buffer_impl = {
-	.destroy = title_buffer_destroy,
-	.begin_data_ptr_access = title_buffer_access,
-	.end_data_ptr_access = title_buffer_end_access,
+static const struct wlr_buffer_impl image_buffer_impl = {
+	.destroy = image_buffer_destroy,
+	.begin_data_ptr_access = image_buffer_access,
+	.end_data_ptr_access = image_buffer_end_access,
 };
+
+static struct image_buffer *create_image_buffer(int width, int height) {
+	struct image_buffer *buffer = calloc(1, sizeof(*buffer));
+	if (!buffer) return NULL;
+	buffer->image = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
+	if (cairo_surface_status(buffer->image) != CAIRO_STATUS_SUCCESS) {
+		cairo_surface_destroy(buffer->image);
+		free(buffer);
+		return NULL;
+	}
+	wlr_buffer_init(&buffer->base, &image_buffer_impl, width, height);
+	return buffer;
+}
+
+struct wlr_buffer *scene_color_buffer(const float color[static 4]) {
+	struct image_buffer *buffer = create_image_buffer(1, 1);
+	if (!buffer) return NULL;
+	/* Scene rectangle colors are premultiplied RGBA. Cairo stores native ARGB. */
+	uint32_t pixel = (uint32_t)lroundf(255 * color[3]);
+	for (size_t i = 0; i < 3; i++)
+		pixel = (pixel << 8) | (uint32_t)lroundf(255 * color[i]);
+	*(uint32_t *)cairo_image_surface_get_data(buffer->image) = pixel;
+	cairo_surface_mark_dirty(buffer->image);
+	return &buffer->base;
+}
+
+void update_scene_backdrop(struct output *output, const struct wlr_box *box) {
+	struct wlr_scene_buffer *node = output->backdrop;
+	if (!node) return;
+	if (output->server->config.has_background) {
+		wlr_scene_node_set_enabled(&node->node, false);
+		return;
+	}
+
+	/* The backdrop is smooth and static. Cache a small, opaque image per aspect ratio. */
+	const int height = 256;
+	int width = lround(fmin(2048, fmax(1, (double)box->width * height / box->height)));
+	if (width != output->backdrop_width) {
+		struct image_buffer *buffer = create_image_buffer(width, height);
+		if (!buffer) {
+			wlr_scene_node_set_enabled(&node->node, false);
+			return;
+		}
+		uint8_t *data = cairo_image_surface_get_data(buffer->image);
+		int stride = cairo_image_surface_get_stride(buffer->image);
+		double aspect = (double)width / height;
+		const double base[] = {.028, .043, .068};
+		const double top[] = {.071, .112, .165};
+		const double glow1[] = {.073, .164, .202};
+		const double glow2[] = {.142, .079, .179};
+		const double wave1[] = {.05, .105, .12};
+		const double wave2[] = {.052, .063, .107};
+		for (int y = 0; y < height; y++) {
+			uint32_t *row = (uint32_t *)(data + y * stride);
+			double v = (y + .5) / height;
+			for (int x = 0; x < width; x++) {
+				double u = (x + .5) / height;
+				double a = exp(-5 * hypot(u - .29, v - .72));
+				double b = exp(-4 * hypot(u - (aspect - .24), v - .23));
+				double wave = v + .18 * sin(2.8 * u + .5) + .095 * cos(7 * u);
+				double c = exp(-19 * fabs(wave - .29));
+				double d = exp(-26 * fabs(wave - .45));
+				uint32_t pixel = 255;
+				for (size_t i = 0; i < 3; i++) {
+					double channel = base[i] + (top[i] - base[i]) * v +
+						glow1[i] * a + glow2[i] * b + wave1[i] * c + wave2[i] * d;
+					pixel = (pixel << 8) | (uint32_t)lround(255 * fmin(1, channel));
+				}
+				row[x] = pixel;
+			}
+		}
+		cairo_surface_mark_dirty(buffer->image);
+		wlr_scene_buffer_set_buffer(node, &buffer->base);
+		pixman_region32_t opaque;
+		pixman_region32_init_rect(&opaque, 0, 0, width, height);
+		wlr_scene_buffer_set_opaque_region(node, &opaque);
+		pixman_region32_fini(&opaque);
+		wlr_buffer_drop(&buffer->base);
+		output->backdrop_width = width;
+	}
+	wlr_scene_buffer_set_dest_size(node, box->width, box->height);
+	wlr_scene_node_set_position(&node->node, box->x, box->y);
+	wlr_scene_node_set_enabled(&node->node, true);
+}
 
 int decoration_border(const struct config *cfg) {
 	return cfg->decorations == DECORATION_NONE ? 0 : cfg->border;
@@ -112,12 +196,11 @@ enum title_button titlebar_button_at(const struct view *view, double x, double y
 	return TITLE_BUTTON_NONE;
 }
 
-static struct title_buffer *render_title(struct view *view, int width, int height,
+static struct image_buffer *render_title(struct view *view, int width, int height,
 		int pixel_width, int pixel_height) {
 	const struct config *cfg = &view->server->config;
-	struct title_buffer *buffer = calloc(1, sizeof(*buffer));
+	struct image_buffer *buffer = create_image_buffer(pixel_width, pixel_height);
 	if (!buffer) return NULL;
-	buffer->image = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, pixel_width, pixel_height);
 	cairo_t *cr = cairo_create(buffer->image);
 	float background[4], text[3];
 	outline_color(cfg, view->focus_highlight, background);
@@ -125,6 +208,17 @@ static struct title_buffer *render_title(struct view *view, int width, int heigh
 		text[i] = cfg->title_unfocused_text[i] +
 			(cfg->title_focused_text[i] - cfg->title_unfocused_text[i]) * view->focus_highlight;
 	cairo_scale(cr, (double)pixel_width / width, (double)pixel_height / height);
+	if (cfg->corner_radius && !view->server->effects) {
+		double radius = fmin(cfg->corner_radius + decoration_border(cfg), fmin(height, width / 2.0));
+		double pi = acos(-1);
+		cairo_new_sub_path(cr);
+		cairo_arc(cr, radius, radius, radius, pi, 1.5 * pi);
+		cairo_arc(cr, width - radius, radius, radius, 1.5 * pi, 2 * pi);
+		cairo_line_to(cr, width, height);
+		cairo_line_to(cr, 0, height);
+		cairo_close_path(cr);
+		cairo_clip(cr);
+	}
 	cairo_set_source_rgb(cr, background[0], background[1], background[2]);
 	cairo_paint(cr);
 
@@ -160,12 +254,10 @@ static struct title_buffer *render_title(struct view *view, int width, int heigh
 	cairo_status_t status = cairo_status(cr);
 	cairo_destroy(cr);
 	if (status != CAIRO_STATUS_SUCCESS) {
-		cairo_surface_destroy(buffer->image);
-		free(buffer);
+		wlr_buffer_drop(&buffer->base);
 		return NULL;
 	}
 	cairo_surface_flush(buffer->image);
-	wlr_buffer_init(&buffer->base, &title_buffer_impl, pixel_width, pixel_height);
 	return buffer;
 }
 
@@ -202,7 +294,7 @@ void titlebar_update(struct view *view, const struct wlr_box *bounds) {
 	if (view->title_dirty || view->title_pixel_width != pixel_width ||
 			view->title_pixel_height != pixel_height || view->title_width != frame.width ||
 			view->title_height != frame.height) {
-		struct title_buffer *buffer = render_title(view, frame.width, frame.height, pixel_width, pixel_height);
+		struct image_buffer *buffer = render_title(view, frame.width, frame.height, pixel_width, pixel_height);
 		if (!buffer) {
 			wlr_scene_node_set_enabled(&view->titlebar->node, false);
 			return;

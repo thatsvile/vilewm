@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <wlr/backend.h>
 #include <wlr/types/wlr_cursor.h>
+#include <wlr/types/wlr_cursor_shape_v1.h>
 #include <wlr/types/wlr_data_device.h>
 #include <wlr/types/wlr_keyboard.h>
 #include <wlr/types/wlr_pointer.h>
@@ -662,6 +663,13 @@ static void set_numlock(struct wlr_keyboard *keyboard, bool enabled) {
 	wlr_keyboard_notify_modifiers(keyboard, mods.depressed, mods.latched, locked, mods.group);
 }
 
+static const char default_cursor_shape[] = "default";
+
+static void set_cursor_shape(struct server *server, const char *shape) {
+	wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, shape);
+	server->cursor_shape = shape;
+}
+
 bool reload_input(struct server *server, const struct config *next) {
 	const struct config *previous = &server->config;
 	bool layout_changed = strcmp(previous->keyboard, next->keyboard) != 0;
@@ -673,8 +681,8 @@ bool reload_input(struct server *server, const struct config *next) {
 			xkb_keymap_unref(keymap);
 			return false;
 		}
-		if (server->default_cursor)
-			wlr_cursor_set_xcursor(server->cursor, theme, "default");
+		if (server->cursor_shape)
+			wlr_cursor_set_xcursor(server->cursor, theme, server->cursor_shape);
 		wlr_xcursor_manager_destroy(server->cursor_theme);
 		server->cursor_theme = theme;
 	}
@@ -743,12 +751,11 @@ static void pointer_focus(struct wl_listener *listener, void *data) {
 	struct wlr_seat_pointer_focus_change_event *event = data;
 	if (server->constraint && server->constraint->surface != event->new_surface)
 		clear_constraint(server, true);
-	if (server->default_cursor) return;
+	if (server->cursor_shape == default_cursor_shape) return;
 	if (event->old_surface && event->new_surface &&
 			wl_resource_get_client(event->old_surface->resource) ==
 				wl_resource_get_client(event->new_surface->resource)) return;
-	wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, "default");
-	server->default_cursor = true;
+	set_cursor_shape(server, default_cursor_shape);
 }
 
 static void cursor_request(struct wl_listener *listener, void *data) {
@@ -757,8 +764,19 @@ static void cursor_request(struct wl_listener *listener, void *data) {
 	if (server->seat->pointer_state.focused_client == event->seat_client &&
 			wlr_seat_client_validate_event_serial(event->seat_client, event->serial)) {
 		wlr_cursor_set_surface(server->cursor, event->surface, event->hotspot_x, event->hotspot_y);
-		server->default_cursor = false;
+		server->cursor_shape = NULL;
 	}
+}
+
+static void cursor_shape_request(struct wl_listener *listener, void *data) {
+	struct server *server = wl_container_of(listener, server, cursor_shape_request);
+	struct wlr_cursor_shape_manager_v1_request_set_shape_event *event = data;
+	if (event->device_type != WLR_CURSOR_SHAPE_MANAGER_V1_DEVICE_TYPE_POINTER ||
+			server->seat->pointer_state.focused_client != event->seat_client ||
+			!wlr_seat_client_validate_event_serial(event->seat_client, event->serial))
+		return;
+	const char *shape = wlr_cursor_shape_v1_name(event->shape);
+	set_cursor_shape(server, !shape || !strcmp(shape, default_cursor_shape) ? default_cursor_shape : shape);
 }
 
 static void selection(struct wl_listener *listener, void *data) {
@@ -780,8 +798,7 @@ void setup_input(struct server *server) {
 	server->cursor_theme = wlr_xcursor_manager_create(NULL, server->config.cursor_size);
 	server->seat = wlr_seat_create(server->display, "seat0");
 	wlr_cursor_attach_output_layout(server->cursor, server->layout);
-	wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, "default");
-	server->default_cursor = true;
+	set_cursor_shape(server, default_cursor_shape);
 	LISTEN(&server->backend->events.new_input, server->new_input, new_input);
 	LISTEN(&server->cursor->events.motion, server->motion, motion);
 	LISTEN(&server->cursor->events.motion_absolute, server->absolute, absolute);
@@ -790,6 +807,9 @@ void setup_input(struct server *server) {
 	LISTEN(&server->cursor->events.frame, server->pointer_frame, pointer_frame);
 	LISTEN(&server->cursor->events.swipe_update, server->swipe, swipe);
 	LISTEN(&server->seat->events.request_set_cursor, server->cursor_request, cursor_request);
+	struct wlr_cursor_shape_manager_v1 *shapes = wlr_cursor_shape_manager_v1_create(server->display, 1);
+	if (shapes)
+		LISTEN(&shapes->events.request_set_shape, server->cursor_shape_request, cursor_shape_request);
 	LISTEN(&server->seat->pointer_state.events.focus_change, server->pointer_focus, pointer_focus);
 	LISTEN(&server->seat->keyboard_state.events.focus_change, server->constraint_keyboard_focus, constraint_keyboard_focus);
 	LISTEN(&server->pointer_constraints->events.new_constraint, server->new_constraint, new_constraint);
