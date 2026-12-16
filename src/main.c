@@ -228,6 +228,10 @@ static void after_output_damage(struct wl_listener *listener, void *data) {
 static void destroy_output(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct output *output = wl_container_of(listener, output, destroy);
+	detach_output(output);
+}
+
+void detach_output(struct output *output) {
 	struct server *server = output->server;
 	close_output_layers(output);
 	finish_scene_fades(output);
@@ -282,6 +286,7 @@ static void destroy_output(struct wl_listener *listener, void *data) {
 static void layout_change(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct server *server = wl_container_of(listener, server, layout_change);
+	outputs_changed(server);
 	struct output *output;
 	wl_list_for_each(output, &server->outputs, link) {
 		if (wlr_output_layout_get(server->layout, output->wlr)) {
@@ -296,6 +301,7 @@ static void request_state(struct wl_listener *listener, void *data) {
 	struct output *output = wl_container_of(listener, output, request_state);
 	struct wlr_output_event_request_state *event = data;
 	if (wlr_output_commit_state(output->wlr, event->state)) {
+		outputs_changed(output->server);
 		output->gpu.wallpaper_dirty = true;
 		arrange_layers(output);
 		layout_output(output);
@@ -317,6 +323,7 @@ static void new_output(struct wl_listener *listener, void *data) {
 	if (wlr->non_desktop || !wlr_output_init_render(wlr, server->allocator, server->renderer)) {
 		return;
 	}
+	track_connector(server, wlr);
 	struct wlr_output_state state;
 	wlr_output_state_init(&state);
 	wlr_output_state_set_enabled(&state, true);
@@ -354,16 +361,20 @@ static void new_output(struct wl_listener *listener, void *data) {
 		return;
 	}
 
+	attach_output(server, wlr, profile);
+}
+
+bool attach_output(struct server *server, struct wlr_output *wlr, const struct monitor_config *profile) {
 	struct output *output = calloc(1, sizeof(*output));
 	if (!output) {
-		return;
+		return false;
 	}
 	output->server = server;
 	output->wlr = wlr;
 	wl_list_init(&output->scene_fades);
 	if (!workspace_init(output)) {
 		free(output);
-		return;
+		return false;
 	}
 	pixman_region32_init(&output->saved_scene_damage);
 	pixman_region32_init(&output->output_damage);
@@ -388,7 +399,7 @@ static void new_output(struct wl_listener *listener, void *data) {
 		pixman_region32_fini(&output->cursor_region);
 		workspace_finish(output);
 		free(output);
-		return;
+		return false;
 	}
 	wlr_scene_output_layout_add_output(server->scene_layout, entry, output->scene);
 	float color[4];
@@ -414,6 +425,7 @@ static void new_output(struct wl_listener *listener, void *data) {
 	layout_output(output);
 	wlr_output_schedule_frame(wlr);
 	wlr_log(WLR_INFO, "Enabled output %s", wlr->name);
+	return true;
 }
 
 static int terminate(int signal, void *data) {
@@ -664,6 +676,7 @@ int main(int argc, char **argv) {
 	if (!setup_layers(&server)) goto cleanup;
 	server.scene_layout = wlr_scene_attach_output_layout(server.scene, server.layout);
 	wlr_xdg_output_manager_v1_create(server.display, server.layout);
+	if (!setup_output_manager(&server)) goto cleanup;
 	LISTEN(&server.backend->events.new_output, server.new_output, new_output);
 	LISTEN(&server.layout->events.change, server.layout_change, layout_change);
 	setup_shell(&server);
@@ -720,6 +733,10 @@ cleanup:
 	}
 	if (server.grab_resize_timer) wl_event_source_remove(server.grab_resize_timer);
 	wl_display_destroy_clients(server.display);
+	if (server.output_manager) {
+		wl_list_remove(&server.apply_outputs.link);
+		wl_list_remove(&server.test_outputs.link);
+	}
 	if (server.capture_request.notify) wl_list_remove(&server.capture_request.link);
 	if (server.new_decoration.notify) wl_list_remove(&server.new_decoration.link);
 	if (server.new_layer.notify) wl_list_remove(&server.new_layer.link);
@@ -748,6 +765,7 @@ cleanup:
 	if (server.backend) {
 		wlr_backend_destroy(server.backend);
 	}
+	if (server.publish_outputs) wl_event_source_remove(server.publish_outputs);
 	effects_shutdown(&server);
 	if (server.cursor) {
 		wlr_cursor_destroy(server.cursor);

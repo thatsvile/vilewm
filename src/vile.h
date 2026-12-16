@@ -134,6 +134,10 @@ struct server {
 	struct wlr_scene_rect *drop_indicator;
 	uint64_t next_column;
 	struct wlr_output_layout *layout;
+	struct wlr_output_manager_v1 *output_manager;
+	struct wl_listener apply_outputs, test_outputs;
+	struct wl_list connectors;
+	struct wl_event_source *publish_outputs;
 	struct wlr_scene_output_layout *scene_layout;
 	struct wlr_cursor *cursor;
 	struct wlr_relative_pointer_manager_v1 *relative_pointer;
@@ -240,6 +244,11 @@ bool workspace_activate(struct output *output, struct workspace *target, struct 
 bool setup_layers(struct server *server);
 void arrange_layers(struct output *output);
 void update_layer_visibility(struct output *output, bool fullscreen);
+bool setup_output_manager(struct server *server);
+void track_connector(struct server *server, struct wlr_output *wlr);
+void outputs_changed(struct server *server);
+bool attach_output(struct server *server, struct wlr_output *wlr, const struct monitor_config *profile);
+void detach_output(struct output *output);
 void close_output_layers(struct output *output);
 struct wlr_box output_work_area(struct output *output);
 struct layer_surface *layer_at_node(struct server *server, struct wlr_scene_node *node);
