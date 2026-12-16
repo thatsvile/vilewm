@@ -41,6 +41,7 @@ void sync_keyboard_focus(struct server *server) {
 		wlr_xwayland_surface_try_from_wlr_surface(surface) : NULL;
 	if (old_x11) wlr_xwayland_surface_activate(old_x11, false);
 	if (new_x11) {
+		if (new_x11->minimized) wlr_xwayland_surface_set_minimized(new_x11, false);
 		if (wlr_xwayland_surface_icccm_input_model(new_x11) == WLR_ICCCM_INPUT_MODEL_GLOBAL)
 			wlr_xwayland_surface_offer_focus(new_x11);
 		else

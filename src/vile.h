@@ -48,6 +48,7 @@ struct output {
 	struct wl_listener frame, destroy, request_state;
 	struct wl_listener before_output_damage, after_output_damage;
 	pixman_region32_t saved_scene_damage, output_damage, cursor_region;
+	bool refresh_pointer;
 	bool separating_output_damage, needs_copy;
 	struct gpu_output gpu;
 	struct wlr_box usable;
@@ -77,7 +78,7 @@ struct view {
 	struct wlr_xdg_toplevel_decoration_v1 *decoration;
 	bool negotiated_titlebar;
 	struct wlr_xwayland_surface *x11;
-	struct wl_listener associate, dissociate, request_configure, request_activate, set_geometry, set_override_redirect;
+	struct wl_listener associate, dissociate, map_request, minimize, size_hints, request_configure, request_activate, set_geometry, set_override_redirect;
 	struct wlr_scene_tree *tree, *content;
 	struct wlr_scene *capture_scene;
 	struct wlr_ext_foreign_toplevel_handle_v1 *capture_handle;
@@ -91,6 +92,7 @@ struct view {
 	struct wl_list link;
 	struct wl_listener map, unmap, commit, destroy, move, resize, maximize, fullscreen, app_id, title;
 	bool mapped, fullscreened, maximized, positioned;
+	bool inferred_fullscreen, force_windowed;
 	struct wlr_box floating, target, geometry;
 	bool is_floating;
 	int requested_width, requested_height;
@@ -149,6 +151,7 @@ struct server {
 	struct wlr_seat *seat;
 	struct wl_list outputs, views, keyboards;
 	struct view *focused, *grabbed;
+	bool center_on_focus;
 	struct output *workspace_output;
 	struct wlr_box grab_box;
 	double grab_x, grab_y, last_grab_resize, drop_fade_started;
@@ -291,6 +294,7 @@ void refresh_layer_rule(struct layer_surface *layer);
 struct wlr_buffer *scene_color_buffer(const float color[static 4]);
 void update_scene_backdrop(struct output *output, const struct wlr_box *box);
 void background_color(const struct config *cfg, float color[static 4]);
+bool center_focus_cursor(struct output *output);
 void update_pointer(struct server *server, uint32_t time);
 void start_grab(struct view *view, uint32_t edges, uint32_t button);
 void effects_damage_view(struct view *view);

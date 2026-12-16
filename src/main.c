@@ -166,7 +166,10 @@ static void frame(struct wl_listener *listener, void *data) {
 	double now = monotime();
 	bool moving = animate(output, now);
 	struct server *server = output->server;
-	if (was_scrolling && output->scroll == output->scroll_goal &&
+	bool centered = center_focus_cursor(output);
+	bool refresh = output->refresh_pointer && !moving;
+	if (refresh) output->refresh_pointer = false;
+	if ((centered || refresh || (was_scrolling && output->scroll == output->scroll_goal)) &&
 			!server->grabbed && !server->grab_button &&
 			!server->seat->pointer_state.button_count && !wlr_seat_pointer_has_grab(server->seat) &&
 			pointer_output(server) == output) {

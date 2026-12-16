@@ -47,6 +47,17 @@ void focus_column(struct server *server, int direction) {
 		focus_step(server, direction);
 		return;
 	}
+	/* Fullscreen windows remain keyboard destinations, but never tile drop targets. */
+	struct wl_list *head = &server->views, *link = &view->link;
+	while ((link = direction < 0 ? link->prev : link->next) != head) {
+		struct view *other = wl_container_of(link, other, link);
+		if (!view_on_workspace(other, view->output)) continue;
+		if (other->fullscreened) {
+			focus_view(server, other);
+			return;
+		}
+		if (view_is_tiled(other) && !same_column(view, other)) break;
+	}
 	struct view *target = neighbor(column_end(view, direction), direction);
 	if (!target) {
 		return;

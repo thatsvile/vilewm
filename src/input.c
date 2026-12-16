@@ -304,6 +304,7 @@ static void position_pointer(struct server *server, uint32_t time, bool allow_ho
 	struct wlr_surface *surface;
 	struct view *view = hit(server, &surface, &sx, &sy, NULL);
 	if (allow_hover && server->config.focus_follows_mouse && view && view != server->focused &&
+			view->output && !view->output->refresh_pointer &&
 			view_on_workspace(view, view->output) && !server->layer_focus &&
 			!server->grab_button && !server->seat->pointer_state.button_count &&
 			!wlr_seat_pointer_has_grab(server->seat) && hover_visible(view)) {
@@ -323,8 +324,33 @@ void update_pointer(struct server *server, uint32_t time) {
 	position_pointer(server, time, false);
 }
 
+/* Wait for the selected window to settle, not unrelated fades or redraws. */
+bool center_focus_cursor(struct output *output) {
+	struct server *server = output->server;
+	struct view *view = server->focused;
+	if (!server->center_on_focus || !view || !view_on_workspace(view, output)) return false;
+	if (view->x != view->target.x || view->y != view->target.y || view->animating_size ||
+			(view_is_tiled(view) && output->scroll != output->scroll_goal)) return false;
+
+	server->center_on_focus = false;
+	if (!view->tree->node.enabled || server->grabbed || server->grab_button ||
+			server->seat->pointer_state.button_count || wlr_seat_pointer_has_grab(server->seat) ||
+			server->constraint || server->layer_focus) return false;
+	struct wlr_box box = {view->tree->node.x, view->tree->node.y,
+		view->geometry.width, view->geometry.height};
+	struct wlr_box bounds, visible;
+	wlr_output_layout_get_box(server->layout, output->wlr, &bounds);
+	if (!wlr_box_intersection(&visible, &box, &bounds)) return false;
+	struct output *previous = pointer_output(server);
+	if (!wlr_cursor_warp(server->cursor, NULL,
+			visible.x + visible.width / 2.0, visible.y + visible.height / 2.0)) return false;
+	if (previous != output) ipc_changed(server);
+	return true;
+}
+
 static void motion(struct wl_listener *listener, void *data) {
 	struct server *server = wl_container_of(listener, server, motion);
+	server->center_on_focus = false;
 	struct wlr_pointer_motion_event *event = data;
 	wlr_relative_pointer_manager_v1_send_relative_motion(server->relative_pointer, server->seat,
 		(uint64_t)event->time_msec * 1000, event->delta_x, event->delta_y,
@@ -339,6 +365,7 @@ static void motion(struct wl_listener *listener, void *data) {
 
 static void absolute(struct wl_listener *listener, void *data) {
 	struct server *server = wl_container_of(listener, server, absolute);
+	server->center_on_focus = false;
 	struct wlr_pointer_motion_absolute_event *event = data;
 	struct output *previous = pointer_output(server);
 	struct wlr_input_device *device = &event->pointer->base;
@@ -373,6 +400,7 @@ static bool click_in_scroll_margin(struct view *view, double x) {
 
 static void button(struct wl_listener *listener, void *data) {
 	struct server *server = wl_container_of(listener, server, button);
+	server->center_on_focus = false;
 	struct wlr_pointer_button_event *event = data;
 	if (event->state == WL_POINTER_BUTTON_STATE_RELEASED && !server->grabbed &&
 			server->grab_button == event->button) {
@@ -542,6 +570,7 @@ static bool binding(struct server *server, xkb_keysym_t sym, uint32_t modifiers)
 		if (sym == XKB_KEY_Down) action = "grow-height";
 	}
 	if (!action || !strcmp(action, "none")) return false;
+	struct view *previous = server->focused;
 	if (!strncmp(action, "spawn ", 6)) spawn(action + 6);
 	else if (!strcmp(action, "terminal")) spawn(server->terminal);
 	else if (!strcmp(action, "toggle-layout") || !strcmp(action, "toggle-spawn-mode")) {
@@ -578,6 +607,10 @@ static bool binding(struct server *server, xkb_keysym_t sym, uint32_t modifiers)
 		set_fullscreen(server->focused, !server->focused->fullscreened);
 	else if (!strcmp(action, "close") && server->focused)
 		view_close(server->focused);
+	if (server->focused && server->focused != previous) {
+		server->center_on_focus = true;
+		wlr_output_schedule_frame(server->focused->output->wlr);
+	}
 	return true;
 }
 

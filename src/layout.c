@@ -84,8 +84,20 @@ void view_close(struct view *view) {
 	else wlr_xdg_toplevel_send_close(view->xdg);
 }
 
+static bool fullscreen_owner(struct view *view, struct view *focus) {
+	if (!view->fullscreened || !focus) return false;
+	return view == focus || (view->xdg && focus->xdg && focus->xdg->parent == view->xdg) ||
+		(view->x11 && focus->x11 && focus->x11->parent == view->x11);
+}
+
 static void configure_x11(struct view *view, int x, int y, int width, int height) {
 	struct wlr_xwayland_surface *x11 = view->x11;
+	/* Animate the scene only. Moving the X window can change the game's monitor. */
+	if (view->fullscreened && view->output) {
+		struct wlr_box full = output_box(view->output);
+		x = full.x;
+		y = full.y;
+	}
 	x = clamp(x, INT16_MIN, INT16_MAX);
 	y = clamp(y, INT16_MIN, INT16_MAX);
 	width = clamp(width, 1, UINT16_MAX);
@@ -170,6 +182,9 @@ static int stack_priority(const struct view *view) {
 static void stack_view(struct view *view) {
 	struct wlr_scene_node *node = &view->tree->node, *sibling;
 	int priority = stack_priority(view);
+	if ((view->xdg && view->xdg->parent && view->xdg->parent->current.fullscreen) ||
+			(view->x11 && view->x11->parent && view->x11->parent->fullscreen))
+		priority = 3;
 	wl_list_for_each(sibling, &view->server->windows->children, link) {
 		struct view *other = sibling->data;
 		if (stack_priority(other) > priority) {
@@ -323,6 +338,8 @@ static void place(struct view *view) {
 	extent.y -= title;
 	extent.height += title;
 	bool intersects = wlr_box_intersection(&visible, &extent, &bounds);
+	if (view->fullscreened)
+		intersects = x < bounds.x + bounds.width && x + bounds.width > bounds.x;
 	bool visibility_changed = view->tree->node.enabled != intersects;
 	wlr_scene_node_set_enabled(&view->tree->node, intersects);
 	if (visibility_changed && view->x11) update_x11_popups(view->server);
@@ -434,11 +451,12 @@ void layout_output(struct output *output) {
 	int tile = fmax(1, (available - separation) * cfg->tile_width);
 	int floating_count = 0, strip_width = 0;
 	int column_count = 0;
-	bool fullscreen = false;
+	struct view *focus = output->workspace->focused;
+	bool fullscreen = false, past_focus = false;
 	struct view *previous = NULL, *candidate;
 	wl_list_for_each(candidate, &server->views, link) {
 		if (!view_on_workspace(candidate, output)) continue;
-		fullscreen |= candidate->fullscreened;
+		fullscreen |= fullscreen_owner(candidate, focus);
 		if (view_is_tiled(candidate)) {
 			if (!previous || !same_column(previous, candidate)) column_count++;
 			previous = candidate;
@@ -453,6 +471,7 @@ void layout_output(struct output *output) {
 		if (!view_on_workspace(view, output)) {
 			continue;
 		}
+		if (view == focus) past_focus = true;
 		if (wlr_box_empty(&view->floating)) {
 			int width = view->rule.width ? view->rule.width :
 				view->x11 && view->is_floating ? fmax(1, view->geometry.width) : fmax(1, box.width * .61);
@@ -466,6 +485,8 @@ void layout_output(struct output *output) {
 		int title = titlebar_height(view);
 		if (view->fullscreened) {
 			target = full;
+			if (!fullscreen_owner(view, focus))
+				target.x += past_focus ? full.width : -full.width;
 		} else if (view->maximized) {
 			target = (struct wlr_box){box.x + inset, box.y + vertical + title,
 				available, fmax(1, box.height - 2 * vertical - title)};
@@ -522,6 +543,9 @@ void layout_output(struct output *output) {
 			view->animated_height = view->geometry.height > 0 ? view->geometry.height : view->requested_height;
 			view->animating_size = true;
 		}
+		/* A previously hidden game must not sweep across unrelated tiles. */
+		bool snap_fullscreen = view->fullscreened && (size_changed || target.y != view->target.y ||
+			(!view->tree->node.enabled && target.x != full.x));
 		view->target = target;
 		if (!cfg->animations || direct_resize || view->fullscreened) {
 			view->animating_size = false;
@@ -534,7 +558,7 @@ void layout_output(struct output *output) {
 		if (view->xdg && view->xdg->scheduled.tiled != edges) {
 			wlr_xdg_toplevel_set_tiled(view->xdg, edges);
 		}
-		if (!cfg->animations || !view->positioned || direct_resize || (server->grabbed == view && view->is_floating) || view->fullscreened) {
+		if (!cfg->animations || !view->positioned || direct_resize || (server->grabbed == view && view->is_floating) || snap_fullscreen) {
 			effects_damage_view(view);
 			view->x = target.x;
 			view->y = target.y;
@@ -584,9 +608,10 @@ void focus_view(struct server *server, struct view *view) {
 	struct view *previous = server->focused;
 	/* On return from another output, use this workspace's last focused view. */
 	struct view *local_previous = view ? view->workspace->focused : NULL;
-	if (view && previous && previous->output == view->output)
+	if (view && previous && previous->workspace == view->workspace)
 		local_previous = previous;
 	double now = monotime();
+	server->center_on_focus = false;
 	server->focused = view;
 	if (view) {
 		view->workspace->focused = view;
@@ -603,6 +628,14 @@ void focus_view(struct server *server, struct view *view) {
 	ipc_changed(server);
 	sync_keyboard_focus(server);
 	if (!view) return;
+	struct view *candidate;
+	wl_list_for_each(candidate, &server->views, link) {
+		if (candidate->fullscreened && view_on_workspace(candidate, view->output)) {
+			layout_output(view->output);
+			view->output->refresh_pointer = true;
+			break;
+		}
+	}
 	if (needs_raise(view)) {
 		effects_damage_view(view);
 		stack_view(view);
@@ -824,7 +857,10 @@ static void map(struct wl_listener *listener, void *data) {
 		workspace_prune(view->output);
 		if (view_on_workspace(view, view->output)) {
 			layout_output(view->output);
-			if (view->rule.focus >= 0) focus_view(view->server, view);
+			if (view->rule.focus >= 0) {
+				if (view->fullscreened) view->positioned = false;
+				focus_view(view->server, view);
+			}
 		}
 	}
 }
@@ -869,11 +905,21 @@ static void commit(struct wl_listener *listener, void *data) {
 	if (view->xdg && view->xdg->base->initial_commit) {
 		view->output = spawn_output(view->server);
 		view->fullscreened = view->xdg->requested.fullscreen;
+		if (view->fullscreened && view->xdg->requested.fullscreen_output) {
+			struct output *output;
+			wl_list_for_each(output, &view->server->outputs, link) {
+				if (output->wlr == view->xdg->requested.fullscreen_output) view->output = output;
+			}
+		}
 		stack_view(view);
 		view->maximized = view->xdg->requested.maximized;
 		notify_fullscreen(view);
 		notify_maximized(view);
 		opening_rules(view);
+		if (view->fullscreened && view->output) {
+			struct wlr_box full = output_box(view->output);
+			configure(view, full.width, full.height);
+		}
 		wlr_xdg_surface_schedule_configure(view->xdg->base);
 	}
 	sync_view_decoration(view);
@@ -973,7 +1019,7 @@ static void request_maximize(struct wl_listener *listener, void *data) {
 	set_maximized(view, view->xdg->requested.maximized);
 }
 
-void set_fullscreen(struct view *view, bool fullscreen) {
+static void apply_fullscreen(struct view *view, bool fullscreen, bool notify) {
 	if (view->xdg && !view->xdg->base->initialized) {
 		return;
 	}
@@ -984,14 +1030,20 @@ void set_fullscreen(struct view *view, bool fullscreen) {
 	view->animating_size = false;
 	view->fullscreened = fullscreen;
 	stack_view(view);
-	notify_fullscreen(view);
+	if (notify) notify_fullscreen(view);
 	if (view->output && view->mapped) {
-		if (changed) fade_view_in(view);
+		if (changed && !fullscreen) fade_view_in(view);
 		view->positioned = false;
 		layout_output(view->output);
-		focus_view(view->server, view);
-		reveal_view(view);
+		/* A game can drop fullscreen on focus loss. Don't give it focus back. */
+		if (view == view->server->focused) reveal_view(view);
 	}
+}
+
+void set_fullscreen(struct view *view, bool fullscreen) {
+	view->force_windowed = !fullscreen;
+	view->inferred_fullscreen = false;
+	apply_fullscreen(view, fullscreen, true);
 }
 
 static void request_fullscreen(struct wl_listener *listener, void *data) {
@@ -1112,6 +1164,56 @@ static void x11_update_management(struct view *view) {
 	}
 }
 
+/* Wine can clear EWMH fullscreen while keeping a monitor-sized fixed
+ * window. Keep placement independent of the client's EWMH flag. */
+static bool fixed_fullscreen(struct view *view) {
+	if (!view->output || view->force_windowed || view->rule.fullscreen < 0 ||
+			view->x11->parent || view->x11->override_redirect) return false;
+	struct view_size_hints hints = view_size_hints(view);
+	struct wlr_box box = output_box(view->output);
+	return box.width > 0 && box.height > 0 &&
+		hints.min_width == box.width && hints.max_width == box.width &&
+		hints.min_height == box.height && hints.max_height == box.height;
+}
+
+static void x11_size_hints(struct wl_listener *listener, void *data) {
+	(void)data;
+	struct view *view = wl_container_of(listener, view, size_hints);
+	if (!view->mapped || !view->output || view->x11->fullscreen ||
+			(view->fullscreened && !view->inferred_fullscreen)) return;
+	bool infer = fixed_fullscreen(view);
+	if (infer == view->inferred_fullscreen) return;
+	view->inferred_fullscreen = infer;
+	apply_fullscreen(view, infer, false);
+}
+
+static void x11_minimize(struct wl_listener *listener, void *data) {
+	struct view *view = wl_container_of(listener, view, minimize);
+	struct wlr_xwayland_minimize_event *event = data;
+	if (!view->mapped || view->x11->override_redirect) return;
+	/* Wine withdraws its rendering child on focus loss and waits for
+	 * IconicState -> NormalState before restoring it. Keep the tile selectable. */
+	if (!event->minimize || view->server->focused != view)
+		wlr_xwayland_surface_set_minimized(view->x11, event->minimize);
+	else {
+		wlr_xwayland_surface_set_minimized(view->x11, true);
+		wlr_xwayland_surface_set_minimized(view->x11, false);
+	}
+}
+
+static void x11_map_request(struct wl_listener *listener, void *data) {
+	(void)data;
+	struct view *view = wl_container_of(listener, view, map_request);
+	if (view->x11->override_redirect) return;
+	resolve_window_rule(view);
+	if (view->rule.fullscreen < 0 || (!view->rule.fullscreen && !view->x11->fullscreen)) return;
+	view->output = rule_output(view);
+	if (!view->output) view->output = spawn_output(view->server);
+	if (!view->output) return;
+	struct wlr_box full = output_box(view->output);
+	configure_x11(view, full.x, full.y, full.width, full.height);
+}
+
 static void x11_map(struct wl_listener *listener, void *data) {
 	struct view *view = wl_container_of(listener, view, map);
 	struct wlr_xwayland_surface *x11 = view->x11;
@@ -1122,7 +1224,12 @@ static void x11_map(struct wl_listener *listener, void *data) {
 		fade_scene_in(x11_popup_output(view), &view->tree->node);
 		return;
 	}
-	view->fullscreened = x11->fullscreen;
+	view->force_windowed = false;
+	if (!view->output) view->output = spawn_output(view->server);
+	resolve_window_rule(view);
+	if (rule_output(view)) view->output = rule_output(view);
+	view->inferred_fullscreen = !x11->fullscreen && fixed_fullscreen(view);
+	view->fullscreened = x11->fullscreen || view->inferred_fullscreen;
 	view->maximized = x11->maximized_horz && x11->maximized_vert;
 	struct view_size_hints hints = view_size_hints(view);
 	view->is_floating = view->server->spawn_floating || x11->parent || x11->modal ||
@@ -1203,6 +1310,9 @@ static void x11_destroy(struct wl_listener *listener, void *data) {
 	wl_list_remove(&view->associate.link);
 	wl_list_remove(&view->dissociate.link);
 	wl_list_remove(&view->destroy.link);
+	wl_list_remove(&view->minimize.link);
+	wl_list_remove(&view->size_hints.link);
+	wl_list_remove(&view->map_request.link);
 	wl_list_remove(&view->request_configure.link);
 	wl_list_remove(&view->request_activate.link);
 	wl_list_remove(&view->set_geometry.link);
@@ -1222,9 +1332,14 @@ static void x11_destroy(struct wl_listener *listener, void *data) {
 static void x11_request_configure(struct wl_listener *listener, void *data) {
 	struct view *view = wl_container_of(listener, view, request_configure);
 	struct wlr_xwayland_surface_configure_event *event = data;
-	if (!view->mapped || view->tree->node.parent == view->server->x11_popups) {
+	bool fullscreen = view->mapped ? view->fullscreened :
+		view->rule.fullscreen > 0 || (view->rule.fullscreen == 0 && view->x11->fullscreen);
+	if (fullscreen && view->output && !view->x11->override_redirect) {
+		struct wlr_box full = output_box(view->output);
+		wlr_xwayland_surface_configure(view->x11, full.x, full.y, full.width, full.height);
+	} else if (!view->mapped || view->tree->node.parent == view->server->x11_popups) {
 		wlr_xwayland_surface_configure(view->x11, event->x, event->y, event->width, event->height);
-	} else if (view->is_floating && !view->fullscreened && !view->maximized && view->output) {
+	} else if (view->is_floating && !view->maximized && view->output) {
 		resize_view(view, event->mask & XCB_CONFIG_WINDOW_WIDTH ? event->width : 0,
 			event->mask & XCB_CONFIG_WINDOW_HEIGHT ? event->height : 0);
 		configure_x11(view, view->tree->node.x, view->tree->node.y,
@@ -1277,7 +1392,11 @@ static void x11_request_maximize(struct wl_listener *listener, void *data) {
 static void x11_request_fullscreen(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct view *view = wl_container_of(listener, view, fullscreen);
-	if (view->mapped && view->output) set_fullscreen(view, view->x11->fullscreen);
+	if (!view->mapped || !view->output) return;
+	if (view->x11->fullscreen) view->force_windowed = false;
+	view->inferred_fullscreen = !view->x11->fullscreen && fixed_fullscreen(view);
+	bool fullscreen = view->x11->fullscreen || view->inferred_fullscreen;
+	if (fullscreen != view->fullscreened) apply_fullscreen(view, fullscreen, false);
 }
 
 static void new_x11_surface(struct wl_listener *listener, void *data) {
@@ -1291,6 +1410,9 @@ static void new_x11_surface(struct wl_listener *listener, void *data) {
 	LISTEN(&x11->events.associate, view->associate, x11_associate);
 	LISTEN(&x11->events.dissociate, view->dissociate, x11_dissociate);
 	LISTEN(&x11->events.destroy, view->destroy, x11_destroy);
+	LISTEN(&x11->events.request_minimize, view->minimize, x11_minimize);
+	LISTEN(&x11->events.set_size_hints, view->size_hints, x11_size_hints);
+	LISTEN(&x11->events.map_request, view->map_request, x11_map_request);
 	LISTEN(&x11->events.request_configure, view->request_configure, x11_request_configure);
 	LISTEN(&x11->events.request_activate, view->request_activate, x11_request_activate);
 	LISTEN(&x11->events.set_geometry, view->set_geometry, x11_set_geometry);
