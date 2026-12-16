@@ -1045,6 +1045,55 @@ static void output_repaint(struct output *output, struct wlr_buffer *buffer,
 	pixman_region32_fini(&current);
 }
 
+static int retry_commit(void *data) {
+	struct output *output = data;
+	wl_event_source_remove(output->commit_retry);
+	output->commit_retry = NULL;
+	if (output->wlr->enabled) wlr_output_schedule_frame(output->wlr);
+	return 0;
+}
+
+static double elapsed_ms(double now, double then) {
+	return then ? (now - then) * 1000 : -1;
+}
+
+static void commit_failed(struct output *output, double start, bool direct, bool cached) {
+	struct gpu_output *gpu = &output->gpu;
+	struct wlr_output *wlr = output->wlr;
+	unsigned failures = ++output->commit_failures;
+	/* A submitted render fence is still valid when presentation fails.
+	 * Allow two fresh frames before falling back. Avoid idle-loop retries. */
+	bool fallback = failures >= 3;
+	bool implicit = fallback && !output->server->explicit_sync && gpu->render_timeline;
+	int delay = wlr->refresh > 0 ? (999999 + wlr->refresh) / wlr->refresh : 17;
+	wlr_log(WLR_ERROR, "%s: effects output commit failed #%u (%s), seq=%u presented=%u "
+		"since_present_ms=%.2f since_effects_commit_ms=%.2f path_changes=%u since_switch_ms=%.2f "
+		"pending=%d hw_cursor=%d explicit_sync=%d timeline=%d point=%llu, %s",
+		wlr->name, failures, direct ? "direct" : cached ? "cached" : "buffered",
+		wlr->commit_seq, output->presented_seq, elapsed_ms(start, output->last_present),
+		elapsed_ms(start, output->last_commit), output->path_changes,
+		elapsed_ms(start, output->last_path_change), wlr->frame_pending,
+		wlr->hardware_cursor != NULL, output->server->explicit_sync,
+		gpu->render_timeline != NULL, (unsigned long long)gpu->render_point,
+		implicit ? "retrying with implicit sync" : fallback ? "switching to wlroots scene" : "retrying next refresh");
+	if (fallback) {
+		if (implicit) {
+			wlr_drm_syncobj_timeline_unref(gpu->render_timeline);
+			gpu->render_timeline = NULL;
+		} else {
+			gpu->failed = true;
+		}
+		wlr_output_schedule_frame(wlr);
+		return;
+	}
+	output->commit_retry = wl_event_loop_add_timer(wlr->event_loop, retry_commit, output);
+	if (!output->commit_retry || wl_event_source_timer_update(output->commit_retry, delay) < 0) {
+		if (output->commit_retry) wl_event_source_remove(output->commit_retry);
+		output->commit_retry = NULL;
+		wlr_output_schedule_frame(wlr);
+	}
+}
+
 bool effects_frame(struct output *output) {
 	struct gpu_output *gpu = &output->gpu;
 	struct wlr_output *wlr = output->wlr;
@@ -1207,18 +1256,28 @@ bool effects_frame(struct output *output) {
 		pixman_region32_fini(&damage);
 		return wlr_scene_output_commit(output->scene, NULL);
 	}
+	double start = monotime();
 	ok = rendered && wlr_output_commit_state(wlr, &state);
 	if (!ok) {
-		if (options.signal_timeline) {
-			gpu->failed = output->server->explicit_sync;
-			wlr_log(WLR_ERROR, "%s: timeline commit failed, retrying with %s", wlr->name,
-				gpu->failed ? "the wlroots scene" : "implicit sync");
-			wlr_drm_syncobj_timeline_unref(gpu->render_timeline);
-			gpu->render_timeline = NULL;
-			wlr_output_schedule_frame(wlr);
-		}
 		wlr_damage_ring_add_whole(scene_damage);
 		wlr_damage_ring_add_whole(&gpu->history);
+		if (rendered) {
+			commit_failed(output, start, direct, cached);
+		} else {
+			wlr_log(WLR_ERROR, "%s: effects render pass submission failed", wlr->name);
+			if (options.signal_timeline) {
+				wlr_drm_syncobj_timeline_unref(gpu->render_timeline);
+				gpu->render_timeline = NULL;
+				wlr_output_schedule_frame(wlr);
+			}
+		}
+	} else {
+		if (output->commit_failures) {
+			wlr_log(WLR_INFO, "%s: effects commit recovered after %u failures",
+				wlr->name, output->commit_failures);
+			output->commit_failures = 0;
+		}
+		output->last_commit = start;
 	}
 	if (ok && options.signal_timeline && options.signal_point == 1) {
 		wlr_log(WLR_INFO, "%s: output fence synchronization enabled", wlr->name);

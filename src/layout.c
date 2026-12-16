@@ -214,7 +214,8 @@ static void opacity(struct wlr_scene_buffer *buffer, int x, int y, void *data) {
 	(void)y;
 	struct view *view = data;
 	struct wlr_scene_surface *scene = wlr_scene_surface_try_from_buffer(buffer);
-	if (scene && wlr_surface_get_root_surface(scene->surface) == view_surface(view))
+	if (buffer->opacity != view->surface_opacity && scene &&
+			wlr_surface_get_root_surface(scene->surface) == view_surface(view))
 		wlr_scene_buffer_set_opacity(buffer, view->surface_opacity);
 }
 
@@ -744,6 +745,10 @@ bool animate(struct output *output, double now) {
 			refresh_view_opacity(view);
 			effects_damage_view(view);
 			moving |= view->opacity_started != 0;
+		} else if (view->surface_opacity < 1 && view->tree->node.enabled) {
+			/* wlroots restores client opacity on each surface update. A
+			 * desynchronized subsurface can update without a root commit. */
+			wlr_scene_node_for_each_buffer(&view->content->node, opacity, view);
 		}
 		bool moving_tile = output->server->grabbed == view && !output->server->grab_edges && view_is_tiled(view);
 		if (view->animating_size && !moving_tile) {

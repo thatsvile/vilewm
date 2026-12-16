@@ -156,10 +156,19 @@ struct output *active_output(struct server *server) {
 		wl_container_of(server->outputs.next, output, link);
 }
 
+static void presented(struct wl_listener *listener, void *data) {
+	struct output *output = wl_container_of(listener, output, present);
+	const struct wlr_output_event_present *event = data;
+	if (event->presented) {
+		output->last_present = event->when.tv_sec + event->when.tv_nsec / 1e9;
+		output->presented_seq = event->commit_seq;
+	}
+}
+
 static void frame(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct output *output = wl_container_of(listener, output, frame);
-	if (!output->wlr->enabled) {
+	if (!output->wlr->enabled || output->commit_retry) {
 		return;
 	}
 	bool was_scrolling = output->scroll != output->scroll_goal;
@@ -183,6 +192,8 @@ static void frame(struct wl_listener *listener, void *data) {
 		wlr_damage_ring_add_whole(&output->scene->damage_ring);
 		wlr_damage_ring_add_whole(&output->gpu.history);
 		output->used_effects = use_effects;
+		output->last_path_change = now;
+		output->path_changes++;
 		if (!use_effects) {
 			pixman_region32_clear(&output->output_damage);
 			output->needs_copy = false;
@@ -240,6 +251,8 @@ void detach_output(struct output *output) {
 	finish_scene_fades(output);
 	wl_list_remove(&output->link);
 	wl_list_remove(&output->frame.link);
+	wl_list_remove(&output->present.link);
+	if (output->commit_retry) wl_event_source_remove(output->commit_retry);
 	wl_list_remove(&output->request_state.link);
 	wl_list_remove(&output->destroy.link);
 	wl_list_remove(&output->before_output_damage.link);
@@ -413,6 +426,7 @@ bool attach_output(struct server *server, struct wlr_output *wlr, const struct m
 	wlr_damage_ring_init(&output->gpu.history);
 	wl_list_insert(server->outputs.prev, &output->link);
 	LISTEN(&wlr->events.frame, output->frame, frame);
+	LISTEN(&wlr->events.present, output->present, presented);
 	LISTEN(&wlr->events.destroy, output->destroy, destroy_output);
 	LISTEN(&wlr->events.request_state, output->request_state, request_state);
 	struct view *view;
