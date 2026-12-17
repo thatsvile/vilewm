@@ -201,6 +201,7 @@ void resize_view(struct view *view, int width, int height);
 void cycle_column_width(struct view *view);
 int column_available_width(struct view *view);
 bool column_is_centered(struct view *view);
+bool has_row_below(struct view *view);
 uint32_t prepare_column_resize(struct view *view, uint32_t edges);
 void update_tile_drop(struct view *view, bool commit);
 void move_view_to_output(struct view *view, struct output *destination);

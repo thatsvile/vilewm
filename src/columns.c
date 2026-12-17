@@ -18,6 +18,11 @@ static struct view *neighbor(struct view *view, int direction) {
 	return NULL;
 }
 
+bool has_row_below(struct view *view) {
+	struct view *below = neighbor(view, 1);
+	return below && same_column(view, below);
+}
+
 static struct view *column_end(struct view *view, int direction) {
 	struct view *next;
 	while ((next = neighbor(view, direction)) && same_column(view, next)) view = next;

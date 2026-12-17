@@ -300,6 +300,73 @@ static void position_drag_icons(struct server *server) {
 		round(server->cursor->x), round(server->cursor->y));
 }
 
+static const char default_cursor_shape[] = "default";
+
+static void set_cursor_shape(struct server *server, const char *shape) {
+	wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, shape);
+	server->cursor_shape = shape;
+}
+
+/* Use the gap outside the window, with a narrow inside strip for flush edges.
+ * Leave the title bar and upper corners entirely to their usual handlers. */
+static uint32_t resize_edges(struct view *view, double x, double y) {
+	const int outside = 6, inside = 2, corner = 12;
+	x -= view->tree->node.x;
+	y -= view->tree->node.y;
+	int w = view->geometry.width, h = view->geometry.height;
+	if (x < -outside || x >= w + outside || y < outside || y >= h + outside) return 0;
+	bool side = x < inside || x >= w - inside;
+	bool bottom = y >= h - inside;
+	if (!side && !bottom) return 0;
+	uint32_t edges = 0;
+	if (x < corner) edges |= WLR_EDGE_LEFT;
+	else if (x >= w - corner) edges |= WLR_EDGE_RIGHT;
+	if (y >= h - corner && (view->is_floating || has_row_below(view)))
+		edges |= WLR_EDGE_BOTTOM;
+	return edges;
+}
+
+static const char *resize_cursor(uint32_t edges) {
+	switch (edges) {
+	case WLR_EDGE_LEFT: return "w-resize";
+	case WLR_EDGE_RIGHT: return "e-resize";
+	case WLR_EDGE_BOTTOM: return "s-resize";
+	case WLR_EDGE_BOTTOM | WLR_EDGE_LEFT: return "sw-resize";
+	case WLR_EDGE_BOTTOM | WLR_EDGE_RIGHT: return "se-resize";
+	default: return default_cursor_shape;
+	}
+}
+
+static struct view *pointer_hit(struct server *server, struct wlr_surface **surface,
+		double *sx, double *sy, struct layer_surface **layer, uint32_t *edges) {
+	struct view *hit_view = hit(server, surface, sx, sy, layer);
+	*edges = 0;
+	if (server->constraint || server->seat->drag || server->seat->pointer_state.button_count ||
+			wlr_seat_pointer_has_grab(server->seat)) return hit_view;
+	/* Respect popups and layers above the windows. */
+	if (*layer && (*layer)->wlr->current.layer >= ZWLR_LAYER_SHELL_V1_LAYER_TOP) return hit_view;
+	if (*surface && !*layer && (!hit_view ||
+			wlr_surface_get_root_surface(*surface) != view_surface(hit_view))) return hit_view;
+
+	/* Stop at the actual hit so a covered window cannot steal the click. */
+	struct wlr_scene_node *node;
+	wl_list_for_each_reverse(node, &server->windows->children, link) {
+		struct view *view = node->data;
+		if (node->enabled && !view->fullscreened && !view->maximized &&
+				view_on_workspace(view, view->output)) {
+			uint32_t zone = resize_edges(view, server->cursor->x, server->cursor->y);
+			if (zone && view->output == pointer_output(server)) {
+				*edges = zone;
+				*surface = NULL;
+				*layer = NULL;
+				return view;
+			}
+		}
+		if (view == hit_view) break;
+	}
+	return hit_view;
+}
+
 static void position_pointer(struct server *server, uint32_t time, bool allow_hover) {
 	if (server->seat->drag) position_drag_icons(server);
 	if (server->grabbed) {
@@ -310,7 +377,9 @@ static void position_pointer(struct server *server, uint32_t time, bool allow_ho
 	if (server->constraint && server->constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED) return;
 	double sx = 0, sy = 0;
 	struct wlr_surface *surface;
-	struct view *view = hit(server, &surface, &sx, &sy, NULL);
+	struct layer_surface *layer;
+	uint32_t edges;
+	struct view *view = pointer_hit(server, &surface, &sx, &sy, &layer, &edges);
 	if (allow_hover && server->config.focus_follows_mouse && view && view != server->focused &&
 			view->output && !view->output->refresh_pointer &&
 			view_on_workspace(view, view->output) && !server->layer_focus &&
@@ -323,6 +392,9 @@ static void position_pointer(struct server *server, uint32_t time, bool allow_ho
 		wlr_seat_pointer_notify_motion(server->seat, time, sx, sy);
 	} else {
 		wlr_seat_pointer_notify_clear_focus(server->seat);
+		const char *shape = resize_cursor(edges);
+		if (!server->seat->pointer_state.focused_surface && server->cursor_shape != shape)
+			set_cursor_shape(server, shape);
 	}
 	update_constraint(server);
 }
@@ -444,7 +516,8 @@ static void button(struct wl_listener *listener, void *data) {
 		double sx = 0, sy = 0;
 		struct wlr_surface *surface;
 		struct layer_surface *layer;
-		struct view *view = hit(server, &surface, &sx, &sy, &layer);
+		uint32_t resize;
+		struct view *view = pointer_hit(server, &surface, &sx, &sy, &layer, &resize);
 		if (server->layer_focus && server->layer_focus != layer) {
 			server->dismiss_serial++;
 			ipc_changed(server);
@@ -455,6 +528,10 @@ static void button(struct wl_listener *listener, void *data) {
 			enum title_button title_button = surface ? TITLE_BUTTON_NONE :
 				titlebar_button_at(view, server->cursor->x, server->cursor->y);
 			focus_view(server, view);
+			if (resize && event->button == BTN_LEFT && !(modifiers & WLR_MODIFIER_LOGO)) {
+				start_grab(view, resize, event->button);
+				if (server->grabbed) return;
+			}
 			if (event->button == BTN_LEFT && !(modifiers & WLR_MODIFIER_LOGO) &&
 					title_button != TITLE_BUTTON_NONE) {
 				server->grab_button = event->button;
@@ -709,13 +786,6 @@ static void set_numlock(struct wlr_keyboard *keyboard, bool enabled) {
 	uint32_t mask = 1u << num;
 	uint32_t locked = enabled ? mods.locked | mask : mods.locked & ~mask;
 	wlr_keyboard_notify_modifiers(keyboard, mods.depressed, mods.latched, locked, mods.group);
-}
-
-static const char default_cursor_shape[] = "default";
-
-static void set_cursor_shape(struct server *server, const char *shape) {
-	wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, shape);
-	server->cursor_shape = shape;
 }
 
 bool reload_input(struct server *server, const struct config *next) {
