@@ -45,7 +45,11 @@ struct output {
 	struct wl_list workspaces, scene_fades;
 	struct workspace *workspace;
 	struct wl_list link;
-	struct wl_listener frame, destroy, request_state;
+	struct wl_listener frame, present, destroy, request_state;
+	struct wl_event_source *commit_retry;
+	unsigned commit_failures, path_changes;
+	double last_present, last_path_change, last_commit;
+	uint32_t presented_seq;
 	struct wl_listener before_output_damage, after_output_damage;
 	pixman_region32_t saved_scene_damage, output_damage, cursor_region;
 	bool refresh_pointer;
