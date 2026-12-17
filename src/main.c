@@ -218,10 +218,7 @@ static void frame(struct wl_listener *listener, void *data) {
 static void before_output_damage(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct output *output = wl_container_of(listener, output, before_output_damage);
-	if (output->scene && output->used_effects &&
-			(output->server->repaint_mode == DAMAGE_DIRECT ||
-			 output->server->repaint_mode == DAMAGE_CACHE ||
-			 output->server->repaint_mode == DAMAGE_CACHE_PARTIAL) && !output->gpu.failed &&
+	if (output->scene && output->used_effects && !output->gpu.failed &&
 			output->wlr->transform == WL_OUTPUT_TRANSFORM_NORMAL) {
 		pixman_region32_copy(&output->saved_scene_damage, &output->scene->damage_ring.current);
 		output->separating_output_damage = true;
@@ -451,46 +448,6 @@ static int terminate(int signal, void *data) {
 	return 0;
 }
 
-void cycle_repaint_mode(struct server *server) {
-	if (!server->effects) {
-		return;
-	}
-	const char *mode = NULL;
-	switch (server->repaint_mode) {
-	case DAMAGE_DIRECT:
-		server->repaint_mode = DAMAGE_CACHE;
-		mode = "GLES cached scene with full output copy";
-		break;
-	case DAMAGE_CACHE_PARTIAL:
-		server->repaint_mode = DAMAGE_DIRECT;
-		mode = "GLES direct to output with tracked damage";
-		break;
-	case DAMAGE_CACHE:
-		server->repaint_mode = DAMAGE_FULL;
-		mode = "GLES full repaint";
-		break;
-	case DAMAGE_FULL:
-		server->repaint_mode = SCENE_REFERENCE;
-		mode = "wlroots scene renderer";
-		break;
-	case SCENE_REFERENCE:
-		server->repaint_mode = DAMAGE_NORMAL;
-		mode = "GLES tracked damage with swapchain reuse";
-		break;
-	case DAMAGE_NORMAL:
-		server->repaint_mode = DAMAGE_CACHE_PARTIAL;
-		mode = "GLES cached scene with damage-tracked output copy";
-		break;
-	}
-	wlr_log(WLR_INFO, "Flicker diagnostic: %s", mode);
-	struct output *output;
-	wl_list_for_each(output, &server->outputs, link) {
-		wlr_damage_ring_add_whole(&output->scene->damage_ring);
-		wlr_damage_ring_add_whole(&output->gpu.history);
-		wlr_output_schedule_frame(output->wlr);
-	}
-}
-
 struct config_reload {
 	struct server *server;
 	struct config_files files;
@@ -587,7 +544,6 @@ int main(int argc, char **argv) {
 	wlr_log_init(debug ? WLR_DEBUG : WLR_INFO, NULL);
 
 	struct server server = {
-		.repaint_mode = DAMAGE_DIRECT,
 		.trace_damage = debug,
 		.terminal = getenv("VILEWM_TERMINAL"),
 	};

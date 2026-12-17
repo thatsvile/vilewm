@@ -180,10 +180,6 @@ static void delete_targets(struct gpu_output *gpu) {
 	gpu->wallpaper_texture = 0;
 	gpu->wallpaper_dirty = true;
 	glDeleteFramebuffers(1, &gpu->fbo);
-	glDeleteTextures(1, &gpu->cache_texture);
-	glDeleteFramebuffers(1, &gpu->cache_fbo);
-	gpu->cache_fbo = gpu->cache_texture = 0;
-	gpu->cache_failed = false;
 	gpu->direct_failed = false;
 	gpu->logged_direct_mode = false;
 	gpu->scene_texture = gpu->fbo = 0;
@@ -333,10 +329,7 @@ static bool glass_view(struct output *output, struct view *view) {
 
 bool effects_output_needs_pass(struct output *output) {
 	struct server *server = output->server;
-	if (output->gpu.failed || server->repaint_mode == SCENE_REFERENCE)
-		return false;
-	if (server->repaint_mode != DAMAGE_DIRECT)
-		return true;
+	if (output->gpu.failed) return false;
 	if (!server->config.has_background || !wl_list_empty(&output->scene_fades))
 		return true;
 
@@ -979,21 +972,6 @@ static void copy_scene(struct gpu_output *gpu, GLuint target, GLuint texture,
 	glUseProgram(0);
 }
 
-static bool ensure_cache(struct gpu_output *gpu) {
-	gpu->cache_texture = make_texture(gpu->width, gpu->height, GL_RGBA);
-	glGenFramebuffers(1, &gpu->cache_fbo);
-	glBindFramebuffer(GL_FRAMEBUFFER, gpu->cache_fbo);
-	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gpu->cache_texture, 0);
-	bool complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-	if (!complete || glGetError() != GL_NO_ERROR) {
-		glDeleteFramebuffers(1, &gpu->cache_fbo);
-		glDeleteTextures(1, &gpu->cache_texture);
-		gpu->cache_fbo = gpu->cache_texture = 0;
-		return false;
-	}
-	return true;
-}
-
 static uint64_t area(const pixman_region32_t *region) {
 	uint64_t sum = 0;
 	int count;
@@ -1044,7 +1022,7 @@ static double elapsed_ms(double now, double then) {
 	return then ? (now - then) * 1000 : -1;
 }
 
-static void commit_failed(struct output *output, double start, bool direct, bool cached) {
+static void commit_failed(struct output *output, double start, bool direct) {
 	struct gpu_output *gpu = &output->gpu;
 	struct wlr_output *wlr = output->wlr;
 	unsigned failures = ++output->commit_failures;
@@ -1056,7 +1034,7 @@ static void commit_failed(struct output *output, double start, bool direct, bool
 	wlr_log(WLR_ERROR, "%s: effects output commit failed #%u (%s), seq=%u presented=%u "
 		"since_present_ms=%.2f since_effects_commit_ms=%.2f path_changes=%u since_switch_ms=%.2f "
 		"pending=%d hw_cursor=%d explicit_sync=%d timeline=%d point=%llu, %s",
-		wlr->name, failures, direct ? "direct" : cached ? "cached" : "buffered",
+		wlr->name, failures, direct ? "direct" : "buffered",
 		wlr->commit_seq, output->presented_seq, elapsed_ms(start, output->last_present),
 		elapsed_ms(start, output->last_commit), output->path_changes,
 		elapsed_ms(start, output->last_path_change), wlr->frame_pending,
@@ -1139,7 +1117,7 @@ bool effects_frame(struct output *output) {
 	/* The wlroots GLES pass has made its output FBO and EGL context current. */
 	GLint target = 0;
 	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &target);
-	bool direct = output->server->repaint_mode == DAMAGE_DIRECT && (resize || !gpu->direct_failed);
+	bool direct = resize || !gpu->direct_failed;
 	if (direct && target > 0) {
 		GLint red, green, blue, alpha;
 		glGetIntegerv(GL_RED_BITS, &red);
@@ -1167,53 +1145,30 @@ bool effects_frame(struct output *output) {
 	pixman_region32_init(&damage);
 	pixman_region32_init(&repaint);
 	pixman_region32_intersect_rect(&damage, &scene_damage->current, 0, 0, wlr->width, wlr->height);
-	bool partial_cache = output->server->repaint_mode == DAMAGE_CACHE_PARTIAL;
-	bool want_cache = partial_cache || output->server->repaint_mode == DAMAGE_CACHE;
-	bool new_cache = want_cache && !gpu->cache_fbo && !gpu->cache_failed;
-	if (new_cache && !ensure_cache(gpu)) {
-		wlr_log(WLR_ERROR, "%s: scene cache unavailable, using full repaint", wlr->name);
-		gpu->cache_failed = true;
-	}
-	bool cached = want_cache && !gpu->cache_failed;
-	if (resize || gpu->wallpaper_dirty || new_cache || (want_cache && !cached) ||
-			output->server->repaint_mode == DAMAGE_FULL) {
+	if (resize || gpu->wallpaper_dirty) {
 		pixman_region32_union_rect(&damage, &damage, 0, 0, wlr->width, wlr->height);
 	}
-	pixman_region32_intersect_rect(&damage, &damage, 0, 0, wlr->width, wlr->height);
-	if (cached) {
-		/* Keep the authoritative scene free of software cursors. */
-		if (pixman_region32_not_empty(&damage)) {
-			paint_scene(output, gpu->fbo, &damage, NULL);
-			copy_scene(gpu, gpu->cache_fbo, gpu->scene_texture, &damage);
-		}
-		if (partial_cache)
-			output_repaint(output, state.buffer, &damage, &repaint);
-		else
-			pixman_region32_union_rect(&repaint, &repaint, 0, 0, wlr->width, wlr->height);
-		copy_scene(gpu, target, gpu->cache_texture, &repaint);
-	} else {
-		output_repaint(output, state.buffer, &damage, &repaint);
-		if (direct && pixman_region32_not_empty(&repaint))
-			paint_scene(output, target, &repaint, pass);
-		if (direct && glGetError() != GL_NO_ERROR) {
-			direct = false;
-			gpu->direct_failed = true;
-			/* A failed direct frame may have already touched the output. */
-			pixman_region32_union_rect(&repaint, &repaint, 0, 0, gpu->width, gpu->height);
-			pixman_region32_copy(&damage, &repaint);
-			wlr_damage_ring_add_whole(&gpu->history);
-			wlr_log(WLR_ERROR, "%s: direct GLES painting failed, using the scene texture", wlr->name);
-		}
-		if (!direct) {
-			ok = ok && ensure_scene_target(gpu);
-			if (ok) {
-				paint_scene(output, gpu->fbo, &repaint, NULL);
-				copy_scene(gpu, target, gpu->scene_texture, &repaint);
-			}
-		}
-		/* Include output-local cursor damage in the display commit as well. */
-		wlr_output_state_set_damage(&state, &repaint);
+	output_repaint(output, state.buffer, &damage, &repaint);
+	if (direct && pixman_region32_not_empty(&repaint))
+		paint_scene(output, target, &repaint, pass);
+	if (direct && glGetError() != GL_NO_ERROR) {
+		direct = false;
+		gpu->direct_failed = true;
+		/* A failed direct frame may have already touched the output. */
+		pixman_region32_union_rect(&repaint, &repaint, 0, 0, gpu->width, gpu->height);
+		pixman_region32_copy(&damage, &repaint);
+		wlr_damage_ring_add_whole(&gpu->history);
+		wlr_log(WLR_ERROR, "%s: direct GLES painting failed, using the scene texture", wlr->name);
 	}
+	if (!direct) {
+		ok = ok && ensure_scene_target(gpu);
+		if (ok) {
+			paint_scene(output, gpu->fbo, &repaint, NULL);
+			copy_scene(gpu, target, gpu->scene_texture, &repaint);
+		}
+	}
+	/* Include output-local cursor damage in the display commit as well. */
+	wlr_output_state_set_damage(&state, &repaint);
 	glBindFramebuffer(GL_FRAMEBUFFER, target);
 	glDisable(GL_SCISSOR_TEST);
 	if (ok) wlr_output_add_software_cursors_to_render_pass(wlr, pass, &repaint);
@@ -1249,7 +1204,7 @@ bool effects_frame(struct output *output) {
 		wlr_damage_ring_add_whole(scene_damage);
 		wlr_damage_ring_add_whole(&gpu->history);
 		if (rendered) {
-			commit_failed(output, start, direct, cached);
+			commit_failed(output, start, direct);
 		} else {
 			wlr_log(WLR_ERROR, "%s: effects render pass submission failed", wlr->name);
 			if (options.signal_timeline) {
@@ -1269,18 +1224,13 @@ bool effects_frame(struct output *output) {
 	if (ok && options.signal_timeline && options.signal_point == 1) {
 		wlr_log(WLR_INFO, "%s: output fence synchronization enabled", wlr->name);
 	}
-	if (ok && cached && !gpu->logged_cached_mode) {
-		wlr_log(WLR_INFO, "%s: cached GLES rendering with %s output copies", wlr->name,
-			partial_cache ? "damage-tracked" : "full");
-		gpu->logged_cached_mode = true;
-	}
 	if (ok && direct && !gpu->logged_direct_mode) {
 		wlr_log(WLR_INFO, "%s: GLES direct to output with tracked damage", wlr->name);
 		gpu->logged_direct_mode = true;
 	}
 	if (ok && output->server->trace_damage) {
 		wlr_log(WLR_DEBUG, "%s: scene-damage=%llu output-repaint=%llu pixels (%s)", wlr->name,
-			(unsigned long long)area(&damage), (unsigned long long)area(&repaint), direct ? "direct" : cached && partial_cache ? "partial cache" : "buffered");
+			(unsigned long long)area(&damage), (unsigned long long)area(&repaint), direct ? "direct" : "buffered");
 	}
 	pixman_region32_fini(&repaint);
 	pixman_region32_fini(&damage);

@@ -620,10 +620,8 @@ static bool binding(struct server *server, xkb_keysym_t sym, uint32_t modifiers)
 		case XKB_KEY_q: action = "close"; break;
 		}
 	}
-	if (!action && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT)) {
-		if (sym == XKB_KEY_q) action = "quit";
-		if (sym == XKB_KEY_d) action = "diagnostics";
-	}
+	if (!action && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT) && sym == XKB_KEY_q)
+		action = "quit";
 	if (!action && modifiers == (WLR_MODIFIER_CTRL | WLR_MODIFIER_SHIFT) && sym == XKB_KEY_z)
 		action = "toggle-transparency";
 	if (!action && (modifiers == WLR_MODIFIER_ALT || modifiers == WLR_MODIFIER_CTRL)) {
@@ -687,7 +685,6 @@ static bool binding(struct server *server, xkb_keysym_t sym, uint32_t modifiers)
 	else if (!strcmp(action, "focus-right")) focus_column(server, 1);
 	else if (!strcmp(action, "quit")) wl_display_terminate(server->display);
 	else if (!strcmp(action, "toggle-transparency")) toggle_app_transparency(server->focused);
-	else if (!strcmp(action, "diagnostics")) cycle_repaint_mode(server);
 	else if (!strcmp(action, "fullscreen") && server->focused)
 		set_fullscreen(server->focused, !server->focused->fullscreened);
 	else if (!strcmp(action, "close") && server->focused)

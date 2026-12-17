@@ -17,10 +17,10 @@
 } while (0)
 
 struct gpu_output {
-	unsigned scene_texture, wallpaper_texture, fbo, cache_texture, cache_fbo;
+	unsigned scene_texture, wallpaper_texture, fbo;
 	int width, height;
 	bool wallpaper_dirty;
-	bool failed, cache_failed, direct_failed, logged_cached_mode, logged_direct_mode;
+	bool failed, direct_failed, logged_direct_mode;
 	struct wlr_damage_ring history;
 	struct wlr_drm_syncobj_timeline *render_timeline;
 	uint64_t render_point;
@@ -175,7 +175,6 @@ struct server {
 	bool tile_drag_moved, animate_resize, grab_centered;
 	unsigned pointers;
 	bool spawn_floating, effects, trace_damage, explicit_sync;
-	enum { DAMAGE_DIRECT, DAMAGE_CACHE, DAMAGE_CACHE_PARTIAL, DAMAGE_FULL, SCENE_REFERENCE, DAMAGE_NORMAL } repaint_mode;
 	const char *terminal;
 	char *transparency_path;
 	struct wl_list transparent_apps;
@@ -186,7 +185,6 @@ struct server {
 };
 
 double monotime(void);
-void cycle_repaint_mode(struct server *server);
 void spawn(const char *command);
 struct output *active_output(struct server *server);
 struct output *pointer_output(struct server *server);
