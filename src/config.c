@@ -12,7 +12,7 @@
 void config_defaults(struct config *cfg) {
 	*cfg = (struct config){.passes = 3, .offset = 2, .inner_gap = 18, .outer_gap = 18, .border = 1, .corner_radius = 12,
 		.cursor_size = 24, .repeat_rate = 30, .repeat_delay = 300, .hover_offscreen_limit = 50,
-		.opacity = .91, .tile_width = .58, .shadows = true,
+		.overview_blur = true, .overview_opacity = .5, .opacity = .91, .tile_width = .58, .shadows = true,
 		.shadow = {.opacity = .57, .softness = 7, .offset_y = 4}, .animations = true, .animation_speed = 1,
 		.active = {.36, .59, .78}, .inactive = {.13, .19, .27}, .terminal = "foot",
 		.drop_indicator_color = {.26, .72, .95},
@@ -67,7 +67,7 @@ static bool bind(struct config *cfg, char *key, char *value) {
 	const char *actions[] = {"terminal", "toggle-layout", "toggle-spawn-mode", "toggle-window-floating", "focus-left", "focus-right",
 		"cycle-column-width", "focus-row-up", "focus-row-down", "tile-left", "tile-right", "stack-left", "stack-right", "tile-up", "tile-down", "shrink-width", "grow-width", "shrink-height", "grow-height",
 		"workspace-left", "workspace-right", "move-to-workspace-left", "move-to-workspace-right",
-		"fullscreen", "toggle-transparency", "close", "quit", "none"};
+		"overview", "fullscreen", "toggle-transparency", "close", "quit", "none"};
 	bool valid = !strncmp(value, "spawn ", 6) && value[6];
 	for (size_t i = 0; i < sizeof(actions) / sizeof(*actions); i++) valid |= !strcmp(value, actions[i]);
 	if (!valid || strlen(value) >= sizeof(item.action)) return false;
@@ -172,6 +172,8 @@ static bool setting(struct config *cfg, struct monitor_config *m, const char *se
 	if (MATCH(s, k)) { if (!number(value, lo, hi, &x) || (integer && x != floor(x))) return false; cfg->field = x; return true; }
 #define FLAG(s, k, field) \
 	if (MATCH(s, k)) { if (!strcmp(value, "true")) cfg->field = true; else if (!strcmp(value, "false")) cfg->field = false; else return false; return true; }
+	FLAG("overview", "blur", overview_blur)
+	NUM("overview", "overlay-opacity", overview_opacity, 0, 1, false)
 	NUM("animations", "speed", animation_speed, .1, 10, false)
 	FLAG("animations", "enabled", animations)
 	NUM("blur", "passes", passes, 0, 6, true)
@@ -383,7 +385,7 @@ static bool load_file(struct config *cfg, const char *path, bool required,
 				rule->corner_radius = -1;
 				layer = rule;
 				cfg->layer_rule_count++;
-			} else if (strcmp(section, "animations") && strcmp(section, "blur") && strcmp(section, "layout") &&
+			} else if (strcmp(section, "overview") && strcmp(section, "animations") && strcmp(section, "blur") && strcmp(section, "layout") &&
 					strcmp(section, "appearance") && strcmp(section, "decorations") && strcmp(section, "input") &&
 					strcmp(section, "session") && strcmp(section, "bindings")) goto invalid;
 			continue;

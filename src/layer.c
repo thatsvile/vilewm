@@ -32,8 +32,12 @@ void sync_keyboard_focus(struct server *server) {
 		server->layer_focus = focus;
 		ipc_changed(server);
 	}
+	if (server->overview && focus) {
+		overview_close(server, false);
+		return;
+	}
 	struct wlr_surface *surface = focus ? focus->wlr->surface :
-		server->focused ? view_surface(server->focused) : NULL;
+		!server->overview && server->focused ? view_surface(server->focused) : NULL;
 	struct wlr_surface *previous = server->seat->keyboard_state.focused_surface;
 	if (surface == previous) return;
 	struct wlr_xwayland_surface *old_x11 = previous ?

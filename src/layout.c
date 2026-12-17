@@ -125,10 +125,14 @@ void outline_color(const struct config *cfg, double focus, float color[static 4]
 	color[3] = .57f + (.88f - .57f) * focus;
 }
 
+float view_render_alpha(struct view *view) {
+	return view->alpha * (view->output ? 1 - view->output->overview_alpha : 1);
+}
+
 static void set_scene_border_color(struct view *view) {
 	float color[4];
 	outline_color(&view->server->config, view->focus_highlight, color);
-	color[3] = view->alpha;
+	color[3] = view_render_alpha(view);
 	for (int i = 0; i < 3; i++) color[i] *= color[3];
 	for (size_t i = 0; i < 4; i++)
 		wlr_scene_rect_set_color(view->borders[i], color);
@@ -221,7 +225,7 @@ static void opacity(struct wlr_scene_buffer *buffer, int x, int y, void *data) {
 
 void refresh_view_opacity(struct view *view) {
 	float app_opacity = animated_view_opacity(view, monotime());
-	double alpha = view->alpha * (view->fullscreened ? 1 : app_opacity);
+	double alpha = view_render_alpha(view) * (view->fullscreened ? 1 : app_opacity);
 	view->surface_opacity = fmin(1, fmax(0, alpha));
 	wlr_scene_node_for_each_buffer(&view->content->node, opacity, view);
 }
@@ -293,6 +297,7 @@ void set_negotiated_titlebar(struct view *view, bool enabled) {
 
 static void update_window_metadata(struct view *view) {
 	capture_view_update(view);
+	if (overview_active(view->output)) overview_changed(view->server);
 	ipc_changed(view->server);
 	int old_height = titlebar_height(view);
 	effects_damage_view(view);
@@ -341,6 +346,7 @@ static void place(struct view *view) {
 	bool intersects = wlr_box_intersection(&visible, &extent, &bounds);
 	if (view->fullscreened)
 		intersects = x < bounds.x + bounds.width && x + bounds.width > bounds.x;
+	if (overview_active(view->output) && view->output->overview_alpha == 1) intersects = false;
 	bool visibility_changed = view->tree->node.enabled != intersects;
 	wlr_scene_node_set_enabled(&view->tree->node, intersects);
 	if (visibility_changed && view->x11) update_x11_popups(view->server);
@@ -372,7 +378,7 @@ static void place(struct view *view) {
 	struct wlr_box shadow_frame = {-border, -title - border, extent.width, extent.height};
 	update_shadow(&view->drop_shadow, view->tree, view->output,
 		cfg->shadows && !view->fullscreened ? &cfg->shadow : NULL, shadow_frame,
-		title ? fmin(radius, title + border) : radius, radius, view->alpha, &bounds);
+		title ? fmin(radius, title + border) : radius, radius, view_render_alpha(view), &bounds);
 
 	/* Scene clipping is expressed in root surface coordinates. */
 	struct wlr_box clip = {bounds.x - x + geo.x, bounds.y - y + geo.y,
@@ -432,6 +438,25 @@ void finish_view_move(struct view *view) {
 	layout_output(view->output);
 	place(view);
 	effects_damage_view(view);
+}
+
+void overview_visibility(struct output *output, bool snap) {
+	/* Commit the destination before exposing any windows under the picker. */
+	if (snap) output->scroll = output->scroll_goal;
+	struct view *view;
+	wl_list_for_each(view, &output->server->views, link) {
+		if (!view_on_workspace(view, output)) continue;
+		if (snap) {
+			view->x = view->target.x;
+			view->y = view->target.y;
+			view->alpha = 1;
+			if (view->animating_size) {
+				view->animating_size = false;
+				configure(view, view->target.width, view->target.height);
+			}
+		}
+		place(view);
+	}
 }
 
 void layout_output(struct output *output) {
@@ -839,6 +864,7 @@ static void map(struct wl_listener *listener, void *data) {
 	sync_view_decoration(view);
 	view->mapped = true;
 	capture_view_map(view);
+	overview_changed(view->server);
 	ipc_changed(view->server);
 	view->focus_highlight = 0;
 	view->focus_started = 0;
@@ -866,6 +892,7 @@ static void map(struct wl_listener *listener, void *data) {
 				}
 			}
 		}
+		if (!parent && !x11_parent) place_overview_terminal(view);
 		workspace_prune(view->output);
 		if (view_on_workspace(view, view->output)) {
 			layout_output(view->output);
@@ -886,6 +913,7 @@ static void unmap(struct wl_listener *listener, void *data) {
 		fade_view_out(view, &view->tree->node, &view->content->node);
 	view->mapped = false;
 	capture_view_unmap(view);
+	overview_changed(view->server);
 	ipc_changed(view->server);
 	view->animating_size = false;
 	if (view->workspace && view->workspace->focused == view) view->workspace->focused = NULL;

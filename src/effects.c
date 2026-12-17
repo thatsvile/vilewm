@@ -330,6 +330,7 @@ static bool glass_view(struct output *output, struct view *view) {
 bool effects_output_needs_pass(struct output *output) {
 	struct server *server = output->server;
 	if (output->gpu.failed) return false;
+	if (overview_tree(output)) return true;
 	if (!server->config.has_background || !wl_list_empty(&output->scene_fades))
 		return true;
 
@@ -650,7 +651,7 @@ static void surface_buffer(struct wlr_scene_buffer *buffer, int x, int y, void *
 		wlr_surface_get_root_surface(scene->surface) == view_surface(view);
 	bool title = view && buffer == view->titlebar;
 	struct wlr_texture *texture = scene ? wlr_surface_get_texture(scene->surface) :
-		title ? view->title_texture : layer->retained ? retained_buffer_texture(buffer) : shadow_texture(buffer->buffer);
+		title ? view->title_texture : layer->retained ? retained_buffer_texture(buffer) : decoration_texture(buffer->buffer);
 	if (!texture || !wlr_texture_is_gles2(texture)) {
 		return;
 	}
@@ -825,7 +826,7 @@ static void paint_view(struct output *output, struct view *view, const pixman_re
 		if (!width) color[3] = 0;
 		else if (title) color[3] = 1;
 		bool glass = gpu->wallpaper_texture && view->rule.blur >= 0;
-		const float glass_params[4] = {glass ? 2 : 8, view->alpha, width * scale, scale};
+		const float glass_params[4] = {glass ? 2 : 8, view_render_alpha(view), width * scale, scale};
 		struct wlr_box quad = glass_quad(&clips, title);
 		pixman_region32_t backdrop;
 		view_glass_region(output, view, &clips, quad, &backdrop);
@@ -921,13 +922,43 @@ static void update_wallpaper_texture(struct output *output) {
 	}
 }
 
+/* Overview nodes are flat and ordered: tint, frames, client previews and labels. */
+static void paint_overview(struct output *output, struct wlr_scene_tree *tree,
+		const pixman_region32_t *work, struct wlr_render_pass *pass) {
+	struct layer layer = {.output = output, .pass = pass, .work = work};
+	struct wlr_scene_node *node;
+	wl_list_for_each(node, &tree->children, link) {
+		if (!node->enabled) continue;
+		if (node->type == WLR_SCENE_NODE_RECT) {
+			struct wlr_scene_rect *rect = wlr_scene_rect_from_node(node);
+			struct wlr_box box = pixels(output, node->x, node->y, rect->width, rect->height);
+			const float params[] = {6, 0, 0, 0};
+			draw(&output->gpu, &decoration, &box, &box, 0, 0, params, rect->color, NULL, NULL, work);
+		} else if (node->type == WLR_SCENE_NODE_BUFFER) {
+			surface_buffer(wlr_scene_buffer_from_node(node), node->x, node->y, &layer);
+		}
+	}
+}
+
 static void paint_scene(struct output *output, GLuint target, const pixman_region32_t *work,
 		struct wlr_render_pass *pass) {
 	struct gpu_output *gpu = &output->gpu;
 	update_wallpaper_texture(output);
 	begin_scene(gpu, target);
-	paint_background(output, work, pass, true);
-	paint_layers(output, ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM, work, pass, true);
+	struct wlr_scene_tree *overview = overview_tree(output);
+	bool blur = overview && output->server->config.overview_blur && gpu->wallpaper_texture;
+	if (!blur || output->overview_alpha < 1) {
+		paint_background(output, work, pass, true);
+		paint_layers(output, ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM, work, pass, true);
+	}
+	if (blur) {
+		struct wlr_box screen = {0, 0, gpu->width, gpu->height};
+		const float copy[] = {7, output->overview_alpha, 0, 0};
+		glBindTexture(GL_TEXTURE_2D, gpu->wallpaper_texture);
+		draw(gpu, &decoration, &screen, &screen, 0, 0, copy, NULL, NULL, NULL, work);
+		glEnable(GL_BLEND);
+		glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+	}
 	struct wlr_scene_node *node;
 	wl_list_for_each(node, &output->server->windows->children, link) {
 		struct view *view = node->data;
@@ -949,6 +980,7 @@ static void paint_scene(struct output *output, GLuint target, const pixman_regio
 		draw(gpu, &decoration, &marker, &marker, 0, 0, params, indicator->color, NULL, NULL, work);
 	}
 
+	if (overview) paint_overview(output, overview, work, pass);
 	paint_layers(output, ZWLR_LAYER_SHELL_V1_LAYER_TOP, work, pass, true);
 	paint_layers(output, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, work, pass, true);
 	wlr_scene_node_for_each_buffer(&output->server->drag_icons->node, surface_buffer, &popups);

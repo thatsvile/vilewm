@@ -38,6 +38,9 @@ struct output {
 	struct server *server;
 	struct wlr_output *wlr;
 	struct wlr_scene_output *scene;
+	struct wlr_scene_tree *fading_overview;
+	double overview_started, overview_from;
+	float overview_alpha;
 	struct wlr_scene_rect *background;
 	struct wlr_scene_buffer *backdrop;
 	int backdrop_width;
@@ -129,6 +132,7 @@ struct keyboard {
 };
 
 struct server {
+	struct overview *overview;
 	struct wl_display *display;
 	struct config config;
 	struct wlr_backend *backend;
@@ -163,7 +167,7 @@ struct server {
 	struct wlr_xcursor_manager *cursor_theme;
 	const char *cursor_shape;
 	struct wlr_seat *seat;
-	struct wl_list outputs, views, keyboards;
+	struct wl_list outputs, views, keyboards, terminal_launches;
 	struct view *focused, *grabbed;
 	bool center_on_focus;
 	struct output *workspace_output;
@@ -171,7 +175,7 @@ struct server {
 	double grab_x, grab_y, last_grab_resize, drop_fade_started;
 	struct wl_event_source *grab_resize_timer;
 	bool grab_resize_pending;
-	uint32_t grab_edges, grab_button;
+	uint32_t grab_edges, grab_button, overview_button;
 	bool tile_drag_moved, animate_resize, grab_centered;
 	unsigned pointers;
 	bool spawn_floating, effects, trace_damage, explicit_sync;
@@ -184,8 +188,30 @@ struct server {
 	struct wl_listener cursor_request, cursor_shape_request, pointer_focus, selection, primary_selection;
 };
 
+struct wlr_scene_tree *overview_tree(struct output *output);
+bool animate_overview(struct output *output, double now);
+void finish_overview_fade(struct output *output);
+float view_render_alpha(struct view *view);
+bool overview_active(struct output *output);
+void overview_open(struct server *server);
+void overview_close_selected(struct server *server);
+void overview_close(struct server *server, bool select);
+void overview_changed(struct server *server);
+void overview_key(struct server *server, xkb_keysym_t sym, bool reverse);
+void overview_release(struct server *server);
+void overview_motion(struct server *server);
+void overview_click(struct server *server, bool left);
+void overview_scroll(struct server *server, double delta, bool discrete);
+void overview_visibility(struct output *output, bool snap);
+enum overview_label_style { OVERVIEW_LABEL, OVERVIEW_HEADING, OVERVIEW_ACTIVE };
+void overview_label(struct wlr_scene_tree *tree, struct output *output, const char *text,
+	int x, int y, int width, int height, enum overview_label_style style);
+
 double monotime(void);
-void spawn(const char *command);
+pid_t spawn(const char *command);
+void overview_spawn_terminal(struct server *server);
+void place_overview_terminal(struct view *view);
+void finish_terminal_launches(struct server *server);
 struct output *active_output(struct server *server);
 struct output *pointer_output(struct server *server);
 void layout_output(struct output *output);
@@ -307,7 +333,7 @@ void refresh_layer_rule(struct layer_surface *layer);
 void update_shadow(struct scene_shadow *shadow, struct wlr_scene_tree *parent,
 	struct output *output, const struct shadow_config *style, struct wlr_box frame,
 	int top, int bottom, float alpha, const struct wlr_box *bounds);
-struct wlr_texture *shadow_texture(struct wlr_buffer *buffer);
+struct wlr_texture *decoration_texture(struct wlr_buffer *buffer);
 struct wlr_buffer *scene_color_buffer(const float color[static 4]);
 void update_scene_backdrop(struct output *output, const struct wlr_box *box);
 void background_color(const struct config *cfg, float color[static 4]);

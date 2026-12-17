@@ -65,7 +65,7 @@ static bool shadow_input(struct wlr_scene_buffer *buffer, double *x, double *y) 
 	return false;
 }
 
-struct wlr_texture *shadow_texture(struct wlr_buffer *buffer) {
+struct wlr_texture *decoration_texture(struct wlr_buffer *buffer) {
 	if (!buffer || buffer->impl != &image_buffer_impl) return NULL;
 	struct image_buffer *image = wl_container_of(buffer, image, base);
 	return image->texture;
@@ -455,7 +455,7 @@ void titlebar_update(struct view *view, const struct wlr_box *bounds) {
 		fade = animation_progress(&view->server->config, monotime() - view->title_fade_started, .16);
 		if (fade == 1) view->title_fade_started = 0;
 	}
-	wlr_scene_buffer_set_opacity(view->titlebar, view->alpha * fade);
+	wlr_scene_buffer_set_opacity(view->titlebar, view_render_alpha(view) * fade);
 	wlr_scene_node_set_enabled(&view->titlebar->node, true);
 }
 
@@ -537,4 +537,71 @@ bool setup_decorations(struct server *server) {
 	if (!manager) return false;
 	LISTEN(&manager->events.new_toplevel_decoration, server->new_decoration, new_decoration);
 	return true;
+}
+
+static double luminance(const float rgb[3]) {
+	double linear[3];
+	for (int i = 0; i < 3; i++)
+		linear[i] = rgb[i] <= .04045 ? rgb[i] / 12.92 : pow((rgb[i]+.055)/1.055, 2.4);
+	return .2126*linear[0] + .7152*linear[1] + .0722*linear[2];
+}
+
+static double text_contrast(double background, const float text[3]) {
+	double foreground = luminance(text);
+	return (fmax(background, foreground)+.05) / (fmin(background, foreground)+.05);
+}
+
+void overview_label(struct wlr_scene_tree *tree, struct output *output, const char *text,
+		int x, int y, int width, int height, enum overview_label_style style) {
+	if (width <= 16) return;
+	const struct config *cfg = &output->server->config;
+	bool heading = style == OVERVIEW_HEADING;
+	float panel[4];
+	background_color(cfg, panel);
+	/* Light palettes can use the same color for background and unfocused text. */
+	double bg = luminance(style == OVERVIEW_ACTIVE ? cfg->active : panel);
+	const float *ink = text_contrast(bg, cfg->title_focused_text) >
+		text_contrast(bg, cfg->title_unfocused_text) ? cfg->title_focused_text : cfg->title_unfocused_text;
+	float scale = output->wlr->scale;
+	struct image_buffer *image = create_image_buffer(ceil(width * scale), ceil(height * scale));
+	if (!image) return;
+	cairo_t *cr = cairo_create(image->image);
+	cairo_scale(cr, scale, scale);
+	PangoLayout *layout = pango_cairo_create_layout(cr);
+	PangoFontDescription *font = pango_font_description_from_string(cfg->title_font);
+	pango_font_description_set_absolute_size(font, (heading ? 14 : 13) * PANGO_SCALE);
+	if (heading) pango_font_description_set_weight(font, PANGO_WEIGHT_BOLD);
+	pango_layout_set_font_description(layout, font);
+	pango_layout_set_single_paragraph_mode(layout, true);
+	pango_layout_set_text(layout, text, -1);
+	if (heading) {
+		int natural;
+		pango_layout_get_pixel_size(layout, &natural, NULL);
+		int panel_width = fmin(width, natural + 32);
+		cairo_set_source_rgb(cr, panel[0], panel[1], panel[2]);
+		cairo_rectangle(cr, (width - panel_width) / 2, 0, panel_width, height);
+		cairo_fill(cr);
+	}
+	pango_layout_set_width(layout, (width - 16) * PANGO_SCALE);
+	pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+	pango_layout_set_alignment(layout, PANGO_ALIGN_CENTER);
+	int h;
+	pango_layout_get_pixel_size(layout, NULL, &h);
+	cairo_move_to(cr, 8, (height - h) * .5);
+	cairo_set_source_rgb(cr, ink[0], ink[1], ink[2]);
+	pango_cairo_show_layout(cr, layout);
+	pango_font_description_free(font);
+	g_object_unref(layout);
+	cairo_destroy(cr);
+	cairo_surface_flush(image->image);
+	if (output->server->effects)
+		image->texture = wlr_texture_from_pixels(output->server->renderer, DRM_FORMAT_ARGB8888,
+			cairo_image_surface_get_stride(image->image), image->base.width, image->base.height,
+			cairo_image_surface_get_data(image->image));
+	struct wlr_scene_buffer *node = wlr_scene_buffer_create(tree, &image->base);
+	wlr_buffer_drop(&image->base);
+	if (node) {
+		wlr_scene_buffer_set_dest_size(node, width, height);
+		wlr_scene_node_set_position(&node->node, x, y);
+	}
 }

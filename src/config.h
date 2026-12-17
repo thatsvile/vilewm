@@ -49,9 +49,9 @@ struct layer_rule {
 struct config {
 	struct shadow_config shadow;
 	int passes, inner_gap, outer_gap, strut, border, corner_radius, cursor_size, repeat_rate, repeat_delay, monitor_count, key_count;
-	float offset, opacity, tile_width;
+	float offset, opacity, tile_width, overview_opacity;
 	float active[3], inactive[3], background[3], drop_indicator_color[3];
-	bool has_background, shader_effects;
+	bool has_background, shader_effects, overview_blur;
 	enum decoration_mode decorations;
 	int title_height, title_padding, title_font_size;
 	char title_font[128];

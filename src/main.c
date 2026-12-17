@@ -35,12 +35,14 @@ double monotime(void) {
 	return ts.tv_sec + ts.tv_nsec / 1e9;
 }
 
-void spawn(const char *command) {
+pid_t spawn(const char *command) {
 	pid_t child = fork();
 	if (child < 0) {
 		perror("fork");
 	} else if (child == 0) {
 		/* Detach launchers without ignoring SIGCHLD in Xwayland's children. */
+		/* The detached command and its children inherit this session ID. */
+		if (setsid() < 0) _exit(127);
 		pid_t detached = fork();
 		if (detached < 0) {
 			perror("fork");
@@ -52,12 +54,17 @@ void spawn(const char *command) {
 		sigaddset(&signals, SIGINT);
 		sigaddset(&signals, SIGTERM);
 		sigprocmask(SIG_UNBLOCK, &signals, NULL);
-		setsid();
 		execl("/bin/sh", "sh", "-c", command, (char *)NULL);
 		_exit(127);
 	} else {
-		while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
+		int status;
+		pid_t result;
+		do {
+			result = waitpid(child, &status, 0);
+		} while (result < 0 && errno == EINTR);
+		if (result == child && WIFEXITED(status) && !WEXITSTATUS(status)) return child;
 	}
+	return -1;
 }
 
 extern char **environ;
@@ -173,7 +180,8 @@ static void frame(struct wl_listener *listener, void *data) {
 	}
 	bool was_scrolling = output->scroll != output->scroll_goal;
 	double now = monotime();
-	bool moving = animate(output, now);
+	bool moving = animate_overview(output, now);
+	moving |= animate(output, now);
 	struct server *server = output->server;
 	bool centered = center_focus_cursor(output);
 	bool refresh = output->refresh_pointer && !moving;
@@ -244,6 +252,8 @@ static void destroy_output(struct wl_listener *listener, void *data) {
 
 void detach_output(struct output *output) {
 	struct server *server = output->server;
+	if (overview_active(output)) overview_close(server, false);
+	finish_overview_fade(output);
 	close_output_layers(output);
 	finish_scene_fades(output);
 	wl_list_remove(&output->link);
@@ -299,9 +309,11 @@ void detach_output(struct output *output) {
 static void layout_change(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct server *server = wl_container_of(listener, server, layout_change);
+	overview_close(server, false);
 	outputs_changed(server);
 	struct output *output;
 	wl_list_for_each(output, &server->outputs, link) {
+		finish_overview_fade(output);
 		if (wlr_output_layout_get(server->layout, output->wlr)) {
 			output->gpu.wallpaper_dirty = true;
 			arrange_layers(output);
@@ -494,6 +506,7 @@ static int reload_config(void *data) {
 		next.offset != server->config.offset || next.has_background != server->config.has_background ||
 		memcmp(next.background, server->config.background, sizeof(next.background)) != 0;
 	server->config = next;
+	overview_changed(server);
 	set_drop_indicator_color(server, server->drop_indicator->color[3]);
 	struct view *view;
 	wl_list_for_each(view, &server->views, link) refresh_view_config(view);
@@ -578,6 +591,7 @@ int main(int argc, char **argv) {
 	wl_list_init(&server.views);
 	wl_list_init(&server.keyboards);
 	wl_list_init(&server.layer_surfaces);
+	wl_list_init(&server.terminal_launches);
 	server.display = wl_display_create();
 	if (!server.display) {
 		config_files_finish(&reload.files);
@@ -684,6 +698,8 @@ int main(int argc, char **argv) {
 	status = EXIT_SUCCESS;
 
 cleanup:
+	overview_close(&server, false);
+	finish_terminal_launches(&server);
 	stop_session_command(startup_pid);
 	if (desktop_portals_started) {
 		char *const stop[] = {"systemctl", "--user", "stop", "vilewm-session.target", NULL};

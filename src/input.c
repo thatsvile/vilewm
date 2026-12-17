@@ -31,6 +31,16 @@ static struct view *hit(struct server *server, struct wlr_surface **surface,
 	*surface = NULL;
 	struct wlr_scene_node *node = wlr_scene_node_at(&server->scene->tree.node,
 		server->cursor->x, server->cursor->y, sx, sy);
+	/* The outgoing picker is purely visual. Hit-test the roots below it. */
+	struct output *output = pointer_output(server);
+	if (output && output->fading_overview && node && node->parent == output->fading_overview) {
+		struct wlr_scene_node *root;
+		wl_list_for_each_reverse(root, &server->scene->tree.children, link) {
+			if (root == &output->fading_overview->node) continue;
+			node = wlr_scene_node_at(root, server->cursor->x, server->cursor->y, sx, sy);
+			if (node) break;
+		}
+	}
 	if (node && node->type == WLR_SCENE_NODE_BUFFER) {
 		struct wlr_scene_surface *scene_surface =
 			wlr_scene_surface_try_from_buffer(wlr_scene_buffer_from_node(node));
@@ -368,6 +378,10 @@ static struct view *pointer_hit(struct server *server, struct wlr_surface **surf
 }
 
 static void position_pointer(struct server *server, uint32_t time, bool allow_hover) {
+	if (server->overview) {
+		if (allow_hover) overview_motion(server);
+		return;
+	}
 	if (server->seat->drag) position_drag_icons(server);
 	if (server->grabbed) {
 		if (!server->grab_edges) drag(server);
@@ -408,12 +422,12 @@ void update_pointer(struct server *server, uint32_t time) {
 bool center_focus_cursor(struct output *output) {
 	struct server *server = output->server;
 	struct view *view = server->focused;
-	if (!server->center_on_focus || !view || !view_on_workspace(view, output)) return false;
+	if (!server->center_on_focus || server->grab_button || !view || !view_on_workspace(view, output)) return false;
 	if (view->x != view->target.x || view->y != view->target.y || view->animating_size ||
 			(view_is_tiled(view) && output->scroll != output->scroll_goal)) return false;
 
 	server->center_on_focus = false;
-	if (!view->tree->node.enabled || server->grabbed || server->grab_button ||
+	if (!view->tree->node.enabled || server->grabbed ||
 			server->seat->pointer_state.button_count || wlr_seat_pointer_has_grab(server->seat) ||
 			server->constraint || server->layer_focus) return false;
 	struct wlr_box box = {view->tree->node.x, view->tree->node.y,
@@ -480,8 +494,21 @@ static bool click_in_scroll_margin(struct view *view, double x) {
 
 static void button(struct wl_listener *listener, void *data) {
 	struct server *server = wl_container_of(listener, server, button);
-	server->center_on_focus = false;
 	struct wlr_pointer_button_event *event = data;
+	if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) server->center_on_focus = false;
+	/* Consume the matching release without holding a pointer grab during selection. */
+	if (event->state == WL_POINTER_BUTTON_STATE_RELEASED && server->overview_button == event->button) {
+		server->overview_button = 0;
+		if (server->overview) overview_release(server);
+		return;
+	}
+	if (server->overview) {
+		if (event->state == WL_POINTER_BUTTON_STATE_PRESSED && !server->overview_button) {
+			server->overview_button = event->button;
+			overview_click(server, event->button == BTN_LEFT);
+		}
+		return;
+	}
 	if (event->state == WL_POINTER_BUTTON_STATE_RELEASED && !server->grabbed &&
 			server->grab_button == event->button) {
 		server->grab_button = 0;
@@ -572,6 +599,10 @@ static void button(struct wl_listener *listener, void *data) {
 static void axis(struct wl_listener *listener, void *data) {
 	struct server *server = wl_container_of(listener, server, axis);
 	struct wlr_pointer_axis_event *event = data;
+	if (server->overview) {
+		overview_scroll(server, event->delta, event->delta_discrete != 0);
+		return;
+	}
 	if (mods(server) & WLR_MODIFIER_LOGO) {
 		scroll_output(pointer_output(server), event->delta * 8);
 		return;
@@ -583,6 +614,7 @@ static void axis(struct wl_listener *listener, void *data) {
 static void swipe(struct wl_listener *listener, void *data) {
 	struct server *server = wl_container_of(listener, server, swipe);
 	struct wlr_pointer_swipe_update_event *event = data;
+	if (server->overview) return;
 	if (event->fingers == 3 && fabs(event->dx) > fabs(event->dy)) {
 		scroll_output(pointer_output(server), -event->dx * 2.5);
 	}
@@ -652,7 +684,20 @@ static bool binding(struct server *server, xkb_keysym_t sym, uint32_t modifiers)
 		if (sym == XKB_KEY_Up) action = "shrink-height";
 		if (sym == XKB_KEY_Down) action = "grow-height";
 	}
+	if (server->overview) {
+		/* Only these desktop actions have a target in the picker. */
+		if (action && !strcmp(action, "overview")) overview_close(server, false);
+		else if (action && !strcmp(action, "close")) overview_close_selected(server);
+		else if (action && !strcmp(action, "terminal")) overview_spawn_terminal(server);
+		else if (!(modifiers & ~WLR_MODIFIER_SHIFT))
+			overview_key(server, sym, modifiers & WLR_MODIFIER_SHIFT);
+		return true;
+	}
 	if (!action || !strcmp(action, "none")) return false;
+	if (!strcmp(action, "overview")) {
+		overview_open(server);
+		return true;
+	}
 	struct view *previous = server->focused;
 	if (!strncmp(action, "spawn ", 6)) spawn(action + 6);
 	else if (!strcmp(action, "terminal")) spawn(server->terminal);

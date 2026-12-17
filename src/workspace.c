@@ -46,6 +46,7 @@ static bool occupied(struct output *output, struct workspace *workspace) {
 }
 
 void workspace_prune(struct output *output) {
+	overview_changed(output->server);
 	ipc_changed(output->server);
 	struct workspace *keep = NULL, *workspace, *next;
 	if (!occupied(output, output->workspace)) {
