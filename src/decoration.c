@@ -5,6 +5,7 @@
 #include <math.h>
 #include <pango/pangocairo.h>
 #include <stdlib.h>
+#include <string.h>
 #include <wlr/interfaces/wlr_buffer.h>
 #include <wlr/render/wlr_texture.h>
 #include <wlr/types/wlr_output.h>
@@ -13,6 +14,7 @@
 struct image_buffer {
 	struct wlr_buffer base;
 	cairo_surface_t *image;
+	struct wlr_texture *texture;
 };
 
 static bool image_buffer_access(struct wlr_buffer *buffer, uint32_t flags,
@@ -31,6 +33,7 @@ static void image_buffer_end_access(struct wlr_buffer *buffer) {
 
 static void image_buffer_destroy(struct wlr_buffer *buffer) {
 	struct image_buffer *title = wl_container_of(buffer, title, base);
+	if (title->texture) wlr_texture_destroy(title->texture);
 	cairo_surface_destroy(title->image);
 	free(title);
 }
@@ -52,6 +55,136 @@ static struct image_buffer *create_image_buffer(int width, int height) {
 	}
 	wlr_buffer_init(&buffer->base, &image_buffer_impl, width, height);
 	return buffer;
+}
+
+/* Shadow buffers have no input region, including the strips next to resize handles. */
+static bool shadow_input(struct wlr_scene_buffer *buffer, double *x, double *y) {
+	(void)buffer;
+	(void)x;
+	(void)y;
+	return false;
+}
+
+struct wlr_texture *shadow_texture(struct wlr_buffer *buffer) {
+	if (!buffer || buffer->impl != &image_buffer_impl) return NULL;
+	struct image_buffer *image = wl_container_of(buffer, image, base);
+	return image->texture;
+}
+
+static double edge_distance(const struct scene_shadow *shadow, double x, double y) {
+	double r = y < shadow->height * .5 ? shadow->top : shadow->bottom;
+	double dx = r - fmin(x, shadow->width - x);
+	double dy = r - fmin(y, shadow->height - y);
+	return (dx > 0 && dy > 0 ? hypot(dx, dy) : fmax(dx, dy)) - r;
+}
+
+static struct image_buffer *shadow_tile(struct scene_shadow *shadow, struct server *server,
+		int left, int top, int width, int height) {
+	const struct shadow_config *style = &shadow->style;
+	int pw = width == 1 ? 1 : ceil(width * shadow->scale);
+	int ph = height == 1 ? 1 : ceil(height * shadow->scale);
+	struct image_buffer *tile = create_image_buffer(pw, ph);
+	if (!tile) return NULL;
+	uint8_t *data = cairo_image_surface_get_data(tile->image);
+	int stride = cairo_image_surface_get_stride(tile->image);
+	for (int j = 0; j < ph; j++) {
+		uint32_t *row = (uint32_t *)(data + j * stride);
+		double y = top + (j + .5) * height / ph;
+		for (int i = 0; i < pw; i++) {
+			double x = left + (i + .5) * width / pw;
+			/* Punch out the caster so transparent content stays untinted. */
+			double outside = edge_distance(shadow, x, y);
+			double a = fmin(1, .5 + outside * shadow->scale);
+			if (a <= 0) continue;
+			double d = edge_distance(shadow, x - style->offset_x, y - style->offset_y);
+			if (style->softness == 0) {
+				a *= fmin(1, .5 - d * shadow->scale);
+			} else if (d > 0) {
+				double t = d / style->softness;
+				a *= exp(-t * t);
+			}
+			if (a <= 0) continue;
+			a *= style->opacity * 255;
+			uint32_t pixel = lround(a);
+			for (int c = 0; c < 3; c++) pixel = (pixel << 8) | lround(a * style->color[c]);
+			row[i] = pixel;
+		}
+	}
+	cairo_surface_mark_dirty(tile->image);
+	/* The optional custom renderer samples the same cached pixels. */
+	if (server->effects)
+		tile->texture = wlr_texture_from_pixels(server->renderer, DRM_FORMAT_ARGB8888, stride, pw, ph, data);
+	return tile;
+}
+
+void update_shadow(struct scene_shadow *shadow, struct wlr_scene_tree *parent,
+		struct output *output, const struct shadow_config *style, struct wlr_box frame,
+		int top, int bottom, float alpha, const struct wlr_box *bounds) {
+	if (!style || !style->opacity || wlr_box_empty(&frame) ||
+			(!style->softness && !style->offset_x && !style->offset_y)) {
+		if (shadow->tree) wlr_scene_node_destroy(&shadow->tree->node);
+		*shadow = (struct scene_shadow){0};
+		return;
+	}
+	/* The center is empty. Only the four corners and one sample across
+	 * each straight edge are needed, even for a full-width bar. */
+	int limit = fmin(frame.width, frame.height) / 2;
+	top = fmin(top, limit);
+	bottom = fmin(bottom, limit);
+	int radius = fmax(top, bottom);
+	int cx = radius + ceil(fabs(style->offset_x)) + 1;
+	int cy = radius + ceil(fabs(style->offset_y)) + 1;
+	int w = fmin(frame.width, 2 * cx + 1), h = fmin(frame.height, 2 * cy + 1);
+	float scale = output->wlr->scale;
+	bool rebuild = !shadow->tree || shadow->width != w || shadow->height != h ||
+		shadow->top != top || shadow->bottom != bottom || shadow->scale != scale ||
+		memcmp(&shadow->style, style, sizeof(*style));
+	if (rebuild) {
+		if (shadow->tree) wlr_scene_node_destroy(&shadow->tree->node);
+		*shadow = (struct scene_shadow){.tree = wlr_scene_tree_create(parent), .style = *style,
+			.width = w, .height = h, .top = top, .bottom = bottom, .scale = scale};
+		if (!shadow->tree) return;
+		wlr_scene_node_lower_to_bottom(&shadow->tree->node);
+	}
+	int pad = ceil(2.5 * style->softness) + 1;
+	int x[] = {-fmax(0, pad - floor(style->offset_x)), fmin(cx, w / 2),
+		w > 2 * cx ? cx + 1 : w / 2, w + fmax(0, pad + ceil(style->offset_x))};
+	int y[] = {-fmax(0, pad - floor(style->offset_y)), fmin(cy, h / 2),
+		h > 2 * cy ? cy + 1 : h / 2, h + fmax(0, pad + ceil(style->offset_y))};
+	int index = 0;
+	for (int j = 0; j < 3; j++) {
+		for (int i = 0; i < 3; i++) {
+			if (i == 1 && j == 1) continue;
+			int k = index++, tw = x[i+1] - x[i], th = y[j+1] - y[j];
+			if (!tw || !th) continue;
+			if (rebuild) {
+				struct image_buffer *tile = shadow_tile(shadow, output->server, x[i], y[j], tw, th);
+				if (!tile) continue;
+				shadow->tiles[k] = wlr_scene_buffer_create(shadow->tree, &tile->base);
+				wlr_buffer_drop(&tile->base);
+				if (shadow->tiles[k]) shadow->tiles[k]->point_accepts_input = shadow_input;
+			}
+			struct wlr_scene_buffer *node = shadow->tiles[k];
+			if (!node) continue;
+			int dx = frame.width - w, dy = frame.height - h;
+			struct wlr_box dest = {
+				parent->node.x + frame.x + x[i] + (i == 2 ? dx : 0),
+				parent->node.y + frame.y + y[j] + (j == 2 ? dy : 0),
+				tw + (i == 1 ? dx : 0), th + (j == 1 ? dy : 0)};
+			struct wlr_box visible;
+			bool show = wlr_box_intersection(&visible, &dest, bounds);
+			wlr_scene_node_set_enabled(&node->node, show);
+			if (!show) continue;
+			double sx = (tw == 1 ? 1 : ceil(tw * scale)) / (double)dest.width;
+			double sy = (th == 1 ? 1 : ceil(th * scale)) / (double)dest.height;
+			struct wlr_fbox src = {(visible.x - dest.x) * sx, (visible.y - dest.y) * sy,
+				visible.width * sx, visible.height * sy};
+			wlr_scene_buffer_set_source_box(node, &src);
+			wlr_scene_buffer_set_dest_size(node, visible.width, visible.height);
+			wlr_scene_node_set_position(&node->node, visible.x - parent->node.x, visible.y - parent->node.y);
+			wlr_scene_buffer_set_opacity(node, alpha);
+		}
+	}
 }
 
 struct wlr_buffer *scene_color_buffer(const float color[static 4]) {

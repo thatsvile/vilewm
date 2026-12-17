@@ -367,6 +367,13 @@ static void place(struct view *view) {
 	set_scene_border_color(view);
 	titlebar_update(view, &bounds);
 
+	const struct config *cfg = &view->server->config;
+	int radius = cfg->corner_radius ? cfg->corner_radius + border : 0;
+	struct wlr_box shadow_frame = {-border, -title - border, extent.width, extent.height};
+	update_shadow(&view->drop_shadow, view->tree, view->output,
+		cfg->shadows && !view->fullscreened ? &cfg->shadow : NULL, shadow_frame,
+		title ? fmin(radius, title + border) : radius, radius, view->alpha, &bounds);
+
 	/* Scene clipping is expressed in root surface coordinates. */
 	struct wlr_box clip = {bounds.x - x + geo.x, bounds.y - y + geo.y,
 		bounds.width, bounds.height};

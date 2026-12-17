@@ -12,7 +12,8 @@
 void config_defaults(struct config *cfg) {
 	*cfg = (struct config){.passes = 3, .offset = 2, .inner_gap = 18, .outer_gap = 18, .border = 1, .corner_radius = 12,
 		.cursor_size = 24, .repeat_rate = 30, .repeat_delay = 300, .hover_offscreen_limit = 50,
-		.opacity = .91, .tile_width = .58, .shadows = true, .animations = true, .animation_speed = 1,
+		.opacity = .91, .tile_width = .58, .shadows = true,
+		.shadow = {.opacity = .57, .softness = 7, .offset_y = 4}, .animations = true, .animation_speed = 1,
 		.active = {.36, .59, .78}, .inactive = {.13, .19, .27}, .terminal = "foot",
 		.drop_indicator_color = {.26, .72, .95},
 		.decorations = DECORATION_AUTO, .title_height = 24, .title_padding = 8, .title_font_size = 14, .title_font = "Monospace",
@@ -115,16 +116,6 @@ static bool window_setting(struct window_rule *rule, const char *key, const char
 	return true;
 }
 
-static bool layer_setting(struct layer_rule *rule, const char *key, const char *value) {
-	if (!strcmp(key, "blur")) return rule_flag(&rule->blur, value);
-	double x;
-	if (!strcmp(key, "corner-radius") && number(value, 0, 128, &x) && x == floor(x)) {
-		rule->corner_radius = x;
-		return true;
-	}
-	return false;
-}
-
 static bool color_setting(float rgb[3], const char *value) {
 	if (strlen(value) != 7 || *value != '#') return false;
 	for (size_t i = 1; i < 7; i++) {
@@ -133,6 +124,42 @@ static bool color_setting(float rgb[3], const char *value) {
 	unsigned long color = strtoul(value + 1, NULL, 16);
 	for (int i = 0; i < 3; i++) rgb[i] = ((color >> (16 - 8*i)) & 255) / 255.f;
 	return true;
+}
+
+static bool shadow_setting(struct shadow_config *shadow, struct layer_rule *rule,
+		const char *key, const char *value) {
+	if (!strcmp(key, "shadow-color")) {
+		if (!color_setting(shadow->color, value)) return false;
+		if (rule) rule->has_shadow_color = true;
+		return true;
+	}
+	double x;
+#define SHADOW_NUM(name, field, lo, hi) \
+	if (!strcmp(key, name)) { \
+		if (!number(value, lo, hi, &x)) return false; \
+		shadow->field = x; \
+		if (rule) rule->has_shadow_##field = true; \
+		return true; \
+	}
+	SHADOW_NUM("shadow-opacity", opacity, 0, 1)
+	SHADOW_NUM("shadow-softness", softness, 0, 128)
+	SHADOW_NUM("shadow-offset-x", offset_x, -512, 512)
+	SHADOW_NUM("shadow-offset-y", offset_y, -512, 512)
+#undef SHADOW_NUM
+	return false;
+}
+
+static bool layer_setting(struct layer_rule *rule, const char *key, const char *value) {
+	if (!strcmp(key, "output")) return copy_setting(rule->output, sizeof(rule->output), value);
+	if (!strcmp(key, "blur")) return rule_flag(&rule->blur, value);
+	if (!strcmp(key, "shadows")) return rule_flag(&rule->shadows, value);
+	if (!strncmp(key, "shadow-", 7)) return shadow_setting(&rule->shadow, rule, key, value);
+	double x;
+	if (!strcmp(key, "corner-radius") && number(value, 0, 128, &x) && x == floor(x)) {
+		rule->corner_radius = x;
+		return true;
+	}
+	return false;
 }
 
 static bool setting(struct config *cfg, struct monitor_config *m, const char *section, char *key, char *value) {
@@ -167,6 +194,8 @@ static bool setting(struct config *cfg, struct monitor_config *m, const char *se
 	NUM("input", "repeat-delay", repeat_delay, 0, 3000, true)
 	NUM("input", "hover-offscreen-limit", hover_offscreen_limit, 0, 100, true)
 	FLAG("appearance", "shadows", shadows)
+	if (!strcmp(section, "appearance") && !strncmp(key, "shadow-", 7))
+		return shadow_setting(&cfg->shadow, NULL, key, value);
 	FLAG("session", "shader-effects", shader_effects)
 	FLAG("session", "desktop-portals", desktop_portals)
 	FLAG("layout", "center-single", center_single)

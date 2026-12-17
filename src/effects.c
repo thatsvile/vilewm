@@ -60,11 +60,6 @@ static const char decoration_source[] = SHAPE
 	"}\n"
 	"void main() {\n"
 	"  if (params.x < .5) { gl_FragColor = vec4(backdrop(pixel/frame), 1.); return; }\n"
-	"  if (params.x < 1.5) {\n"
-	"    float d = max(0., distanceToEdge(pixel - vec2(0., 4.*params.w)));\n"
-	"    float a = (exp(-d*d/(49.*params.w*params.w)) - .006) * color.a;\n"
-	"    gl_FragColor = vec4(0., 0., 0., max(0., a)); return;\n"
-	"  }\n"
 	"  vec2 uv = pixel/frame;\n"
 	"  if (params.x > 7.5) {\n"
 	"    float d = distanceToEdge(pixel);\n"
@@ -285,7 +280,7 @@ static void damage_view_on_output(struct output *output, struct view *view) {
 	if (output->gpu.failed || !output->wlr->enabled) return;
 	struct wlr_box box = view_box(output, view, titlebar_height(view), 0);
 	struct wlr_box screen = {0, 0, output->wlr->width, output->wlr->height};
-	box = outset(box, ceil(fmax(SHADOW, decoration_border(&view->server->config)) * output->wlr->scale) + 2);
+	box = outset(box, ceil(decoration_border(&view->server->config) * output->wlr->scale) + 2);
 	struct wlr_box clipped;
 	if (wlr_box_intersection(&clipped, &box, &screen)) {
 		wlr_damage_ring_add_box(&output->scene->damage_ring, &clipped);
@@ -662,7 +657,7 @@ static void surface_buffer(struct wlr_scene_buffer *buffer, int x, int y, void *
 		wlr_surface_get_root_surface(scene->surface) == view_surface(view);
 	bool title = view && buffer == view->titlebar;
 	struct wlr_texture *texture = scene ? wlr_surface_get_texture(scene->surface) :
-		title ? view->title_texture : layer->retained ? retained_buffer_texture(buffer) : NULL;
+		title ? view->title_texture : layer->retained ? retained_buffer_texture(buffer) : shadow_texture(buffer->buffer);
 	if (!texture || !wlr_texture_is_gles2(texture)) {
 		return;
 	}
@@ -829,11 +824,9 @@ static void paint_view(struct output *output, struct view *view, const pixman_re
 	struct wlr_box body = clips.body.box;
 	struct wlr_box frame = title ? view_box(output, view, title, 0) : body;
 	struct wlr_box border = clips.title.box;
-	float radius = clips.body.bottom_radius;
 	float border_radius = cfg->corner_radius ? (cfg->corner_radius + width) * scale : 0;
 	const float *motion = clips.motion;
 	if (glass_view(output, view)) {
-		struct wlr_box shadow = outset(frame, ceil(SHADOW * scale));
 		float color[4];
 		outline_color(cfg, view->focus_highlight, color);
 		if (!width) color[3] = 0;
@@ -845,12 +838,6 @@ static void paint_view(struct output *output, struct view *view, const pixman_re
 		view_glass_region(output, view, &clips, quad, &backdrop);
 		pixman_region32_intersect(&backdrop, &backdrop, work);
 		bool visible = pixman_region32_not_empty(&backdrop);
-		const float darkness[4] = {0, 0, 0, .57f * view->alpha};
-		const float shadow_params[4] = {1, 0, 0, scale};
-		if (cfg->shadows)
-			draw(gpu, &decoration, &shadow, &frame,
-				title ? fminf(radius, body.y - frame.y) : radius, fminf(radius, body.height * .5f),
-				shadow_params, darkness, NULL, motion, work);
 		if (visible && (glass || width > 0)) {
 			if (glass) glBindTexture(GL_TEXTURE_2D, gpu->wallpaper_texture);
 			float bottom_radius = fminf(border_radius, (border.height - (body.y - frame.y)) * .5f);

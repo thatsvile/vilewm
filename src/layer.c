@@ -2,6 +2,7 @@
 
 #include <fnmatch.h>
 #include <stdlib.h>
+#include <string.h>
 #include <wlr/types/wlr_keyboard.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_output_layout.h>
@@ -87,6 +88,18 @@ struct layer_surface *layer_at_node(struct server *server, struct wlr_scene_node
 
 static void wallpaper_changed(struct layer_surface *layer);
 
+static void update_layer_shadow(struct layer_surface *layer) {
+	struct wlr_scene_node *node = &layer->scene->tree->node;
+	struct wlr_surface *surface = layer->wlr->surface;
+	struct wlr_box frame = {node->x, node->y, surface->current.width, surface->current.height};
+	struct output *output = layer->output;
+	struct wlr_box bounds;
+	wlr_output_layout_get_box(output->server->layout, output->wlr, &bounds);
+	update_shadow(&layer->drop_shadow, layer->tree, output, layer->shadows ? &layer->shadow : NULL,
+		frame, layer->corner_radius, layer->corner_radius,
+		scene_fade_alpha(output, &layer->tree->node, monotime()), &bounds);
+}
+
 void arrange_layers(struct output *output) {
 	struct server *server = output->server;
 	struct wlr_box full, usable;
@@ -106,6 +119,7 @@ void arrange_layers(struct output *output) {
 				wlr_scene_layer_surface_v1_configure(layer->scene, &full, &area);
 				if (x != layer->scene->tree->node.x || y != layer->scene->tree->node.y)
 					wallpaper_changed(layer);
+				if (layer->mapped) update_layer_shadow(layer);
 				if (reserves) usable = area;
 			}
 		}
@@ -177,6 +191,8 @@ static void layer_commit(struct wl_listener *listener, void *data) {
 	if (layer->wlr->initial_commit || layer->wlr->current.committed) {
 		wlr_scene_node_reparent(&layer->tree->node, server->layers[layer->wlr->current.layer]);
 		layer_changed(layer);
+	} else if (layer->mapped && layer->shadows) {
+		update_layer_shadow(layer);
 	}
 }
 
@@ -233,12 +249,23 @@ void refresh_layer_rule(struct layer_surface *layer) {
 	struct server *server = layer->output->server;
 	layer->blur = false;
 	layer->corner_radius = 0;
+	layer->shadows = false;
+	layer->shadow = server->config.shadow;
 	for (int i = 0; i < server->config.layer_rule_count; i++) {
 		struct layer_rule *rule = &server->config.layer_rules[i];
 		if (fnmatch(rule->namespace, layer->wlr->namespace, 0) != 0) continue;
+		if (*rule->output && strcmp(rule->output, layer->output->wlr->name)) continue;
+		if (rule->shadows) layer->shadows = rule->shadows > 0;
+		if (rule->has_shadow_color)
+			memcpy(layer->shadow.color, rule->shadow.color, sizeof(layer->shadow.color));
+		if (rule->has_shadow_opacity) layer->shadow.opacity = rule->shadow.opacity;
+		if (rule->has_shadow_softness) layer->shadow.softness = rule->shadow.softness;
+		if (rule->has_shadow_offset_x) layer->shadow.offset_x = rule->shadow.offset_x;
+		if (rule->has_shadow_offset_y) layer->shadow.offset_y = rule->shadow.offset_y;
 		if (rule->blur) layer->blur = rule->blur > 0;
 		if (rule->corner_radius >= 0) layer->corner_radius = rule->corner_radius;
 	}
+	if (layer->mapped) update_layer_shadow(layer);
 }
 
 static void new_layer(struct wl_listener *listener, void *data) {

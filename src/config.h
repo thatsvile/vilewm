@@ -32,13 +32,22 @@ struct window_rule {
 	bool has_opacity, has_decorations;
 };
 
+struct shadow_config {
+	float color[3], opacity, softness, offset_x, offset_y;
+};
+
 struct layer_rule {
-	char namespace[128];
+	int shadows;
+	struct shadow_config shadow;
+	bool has_shadow_color, has_shadow_opacity, has_shadow_softness;
+	bool has_shadow_offset_x, has_shadow_offset_y;
+	char namespace[128], output[64];
 	int blur;
 	int corner_radius;
 };
 
 struct config {
+	struct shadow_config shadow;
 	int passes, inner_gap, outer_gap, strut, border, corner_radius, cursor_size, repeat_rate, repeat_delay, monitor_count, key_count;
 	float offset, opacity, tile_width;
 	float active[3], inactive[3], background[3], drop_indicator_color[3];

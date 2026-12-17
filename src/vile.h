@@ -11,7 +11,6 @@
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/xwayland/xwayland.h>
 
-#define SHADOW 18
 #define LISTEN(signal, listener, handler) do { \
 	(listener).notify = (handler); \
 	wl_signal_add((signal), &(listener)); \
@@ -61,6 +60,14 @@ struct output {
 	double resize_started, resize_progress;
 };
 
+struct scene_shadow {
+	struct wlr_scene_tree *tree;
+	struct wlr_scene_buffer *tiles[8];
+	struct shadow_config style;
+	int width, height, top, bottom;
+	float scale;
+};
+
 struct layer_surface {
 	struct output *output;
 	struct wlr_layer_surface_v1 *wlr;
@@ -68,7 +75,9 @@ struct layer_surface {
 	struct wlr_scene_layer_surface_v1 *scene;
 	struct wl_list link;
 	struct wl_listener commit, map, unmap, destroy, popup;
-	bool blur, mapped;
+	bool blur, mapped, shadows;
+	struct shadow_config shadow;
+	struct scene_shadow drop_shadow;
 	int corner_radius;
 };
 
@@ -87,6 +96,7 @@ struct view {
 	struct wlr_scene *capture_scene;
 	struct wlr_ext_foreign_toplevel_handle_v1 *capture_handle;
 	struct wlr_ext_image_capture_source_v1 *capture_source;
+	struct scene_shadow drop_shadow;
 	struct wlr_scene_buffer *titlebar;
 	struct wlr_texture *title_texture;
 	int title_width, title_height, title_pixel_width, title_pixel_height;
@@ -296,6 +306,10 @@ void setup_input(struct server *server);
 bool reload_input(struct server *server, const struct config *next);
 void refresh_view_config(struct view *view);
 void refresh_layer_rule(struct layer_surface *layer);
+void update_shadow(struct scene_shadow *shadow, struct wlr_scene_tree *parent,
+	struct output *output, const struct shadow_config *style, struct wlr_box frame,
+	int top, int bottom, float alpha, const struct wlr_box *bounds);
+struct wlr_texture *shadow_texture(struct wlr_buffer *buffer);
 struct wlr_buffer *scene_color_buffer(const float color[static 4]);
 void update_scene_backdrop(struct output *output, const struct wlr_box *box);
 void background_color(const struct config *cfg, float color[static 4]);
