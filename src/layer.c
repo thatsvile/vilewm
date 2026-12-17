@@ -54,8 +54,19 @@ void sync_keyboard_focus(struct server *server) {
 	}
 	struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(server->seat);
 	struct wlr_keyboard_modifiers mods = {0};
-	wlr_seat_keyboard_notify_enter(server->seat, surface,
-		keyboard ? keyboard->keycodes : NULL, keyboard ? keyboard->num_keycodes : 0,
+	/* Never introduce a held shortcut key whose release we will swallow. */
+	uint32_t keys[WLR_KEYBOARD_KEYS_CAP];
+	size_t count = 0;
+	if (keyboard) {
+		const struct keyboard *device = keyboard->data;
+		for (size_t i = 0; i < keyboard->num_keycodes; i++) {
+			uint32_t code = keyboard->keycodes[i];
+			if (device && code < sizeof(device->consumed) / sizeof(device->consumed[0]) &&
+					device->consumed[code]) continue;
+			keys[count++] = code;
+		}
+	}
+	wlr_seat_keyboard_notify_enter(server->seat, surface, keys, count,
 		keyboard ? &keyboard->modifiers : &mods);
 }
 

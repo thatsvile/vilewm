@@ -908,6 +908,8 @@ static void commit(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct view *view = wl_container_of(listener, view, commit);
 	if (view->xdg && view->xdg->base->initial_commit) {
+		/* xdg-shell v7 clients can suppress their top resize handle. */
+		wlr_xdg_toplevel_set_constrained(view->xdg, WLR_EDGE_TOP);
 		view->output = spawn_output(view->server);
 		view->fullscreened = view->xdg->requested.fullscreen;
 		if (view->fullscreened && view->xdg->requested.fullscreen_output) {
@@ -979,13 +981,20 @@ static void request_move(struct wl_listener *listener, void *data) {
 	}
 }
 
+static void client_resize(struct view *view, uint32_t edges) {
+	/* Older clients may still request top resizing. Keep the horizontal
+	 * part of corner drags. Zero would start a move instead. */
+	edges &= ~WLR_EDGE_TOP;
+	if (edges) start_grab(view, edges, 0);
+}
+
 static void request_resize(struct wl_listener *listener, void *data) {
 	struct view *view = wl_container_of(listener, view, resize);
 	struct wlr_xdg_toplevel_resize_event *event = data;
 	if (event->seat->seat == view->server->seat &&
 			wlr_seat_validate_pointer_grab_serial(view->server->seat,
 				view->xdg->base->surface, event->serial)) {
-		start_grab(view, event->edges, 0);
+		client_resize(view, event->edges);
 	}
 }
 
@@ -1383,7 +1392,7 @@ static void x11_request_move(struct wl_listener *listener, void *data) {
 static void x11_request_resize(struct wl_listener *listener, void *data) {
 	struct view *view = wl_container_of(listener, view, resize);
 	struct wlr_xwayland_resize_event *event = data;
-	if (x11_can_grab(view)) start_grab(view, event->edges, 0);
+	if (x11_can_grab(view)) client_resize(view, event->edges);
 }
 
 static void x11_request_maximize(struct wl_listener *listener, void *data) {
@@ -1559,7 +1568,7 @@ static void new_popup(struct wl_listener *listener, void *data) {
 }
 
 void setup_shell(struct server *server) {
-	struct wlr_xdg_shell *shell = wlr_xdg_shell_create(server->display, 6);
+	struct wlr_xdg_shell *shell = wlr_xdg_shell_create(server->display, 7);
 	LISTEN(&shell->events.new_toplevel, server->new_toplevel, new_toplevel);
 	LISTEN(&shell->events.new_popup, server->new_popup, new_popup);
 }

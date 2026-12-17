@@ -40,7 +40,15 @@ static struct view *hit(struct server *server, struct wlr_surface **surface,
 	}
 	if (layer) *layer = layer_at_node(server, node);
 	while (node && node->parent) {
-		if (node->parent == server->windows) return node->data;
+		if (node->parent == server->windows) {
+			struct view *view = node->data;
+			/* A client-side resize margin can overlap our title bar. Keep
+			 * popups above it interactive, but ignore the toplevel margin. */
+			if (view && *surface && titlebar_contains(view, server->cursor->x, server->cursor->y) &&
+					wlr_surface_get_root_surface(*surface) == view_surface(view))
+				*surface = NULL;
+			return view;
+		}
 		node = &node->parent->node;
 	}
 	return NULL;
@@ -637,10 +645,10 @@ static void key(struct wl_listener *listener, void *data) {
 					sym = base[0];
 				}
 			}
-			if (binding(server, sym, modifiers)) {
-				*consumed = true;
-				return;
-			}
+			/* A binding can transfer focus before it returns. */
+			*consumed = true;
+			if (binding(server, sym, modifiers)) return;
+			*consumed = false;
 		}
 	}
 	wlr_seat_keyboard_notify_key(server->seat, event->time_msec, event->keycode, event->state);
@@ -657,6 +665,7 @@ static void keyboard_destroy(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct keyboard *keyboard = wl_container_of(listener, keyboard, destroy);
 	struct server *server = keyboard->server;
+	keyboard->wlr->data = NULL;
 	wl_list_remove(&keyboard->link);
 	wl_list_remove(&keyboard->destroy.link);
 	wl_list_remove(&keyboard->modifiers.link);
@@ -776,6 +785,7 @@ static void new_input(struct wl_listener *listener, void *data) {
 		if (server->config.numlock) set_numlock(keyboard->wlr, true);
 		xkb_keymap_unref(keymap);
 		wlr_keyboard_set_repeat_info(keyboard->wlr, server->config.repeat_rate, server->config.repeat_delay);
+		keyboard->wlr->data = keyboard;
 		wl_list_insert(&server->keyboards, &keyboard->link);
 		LISTEN(&keyboard->wlr->events.key, keyboard->key, key);
 		LISTEN(&keyboard->wlr->events.modifiers, keyboard->modifiers, modifiers);
