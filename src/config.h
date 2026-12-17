@@ -16,6 +16,7 @@ struct monitor_config {
 struct key_config {
 	xkb_keysym_t sym;
 	uint32_t mods;
+	char name[128];
 	char action[256];
 };
 

@@ -34,8 +34,22 @@ static bool number(const char *s, double min, double max, double *out) {
 	return true;
 }
 
-static bool bind(struct config *cfg, char *key, const char *value) {
+static bool copy_setting(char *dest, size_t size, const char *value) {
+	if (!*value || strlen(value) >= size) return false;
+	strcpy(dest, value);
+	return true;
+}
+
+static bool bind(struct config *cfg, char *key, char *value) {
 	struct key_config item = {0};
+	if (!strncmp(value, "name=\"", 6)) {
+		char *name = value + 6;
+		char *end = strchr(name, '"');
+		if (!end || !isspace((unsigned char)end[1])) return false;
+		*end = 0;
+		if (!copy_setting(item.name, sizeof(item.name), trim(name))) return false;
+		value = trim(end + 1);
+	}
 	char *save;
 	char *part = strtok_r(key, "+", &save);
 	while (part && *save) {
@@ -60,12 +74,6 @@ static bool bind(struct config *cfg, char *key, const char *value) {
 	}
 	if (cfg->key_count == 128) return false;
 	cfg->keys[cfg->key_count++] = item;
-	return true;
-}
-
-static bool copy_setting(char *dest, size_t size, const char *value) {
-	if (!*value || strlen(value) >= size) return false;
-	strcpy(dest, value);
 	return true;
 }
 
